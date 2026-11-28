@@ -1,13 +1,109 @@
 # agy-extension
 
-`antigravity-cli` (`agy`) 的跨平台效率增强套件（支持 macOS 与 Windows 10/11）。
+`antigravity-cli` (`agy`) 的跨平台多账号角色管理与自动接力扩展套件（支持 macOS 与 Windows 10/11）。
 
-- `core/patch_agy.py`：跨平台二进制适配与签名/隔离属性清理脚本
-- `unix/`：macOS / Linux 版 `agyud`、`agyp` 与 `install.sh`
-- `windows/`：Windows 版 `agyud.ps1`、`agyp.ps1` 与 `install.ps1`
-- `templates/`：双角色协作规范 `AGENTS.md`
+## 目录结构
+
+```text
+agy-extension/
+├── unix/
+│   ├── agyp                 # macOS 多账号 Keychain 快照、PTY 限额自动接力与保活
+│   └── install.sh           # macOS 一键安装脚本
+├── windows/
+│   ├── agyp.ps1 / agyp.cmd  # Windows 多账号快照切换与自动故障转移
+│   └── install.ps1          # Windows 一键安装脚本（生成 .cmd 并写入 PowerShell Profile）
+├── launchd/
+│   └── com.local.agyp-keepalive.plist.example  # macOS 每 3 天定时刷新凭证模板
+└── templates/
+    └── AGENTS.md            # 双角色（Planner / Executor）计划接力规范模板
+```
+
+---
 
 ## 安装
 
-- **macOS**：`./unix/install.sh`
-- **Windows**：`.\windows\install.ps1`
+### macOS
+```bash
+git clone https://github.com/metathrone/agy-extension.git
+cd agy-extension
+./unix/install.sh
+```
+确保 `~/.local/bin` 已在 `~/.zshrc` 的 `PATH` 中（`install.sh` 会自动追加）：
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+### Windows 10 / 11 (PowerShell)
+```powershell
+git clone https://github.com/metathrone/agy-extension.git
+cd agy-extension
+.\windows\install.ps1
+```
+安装脚本会自动在 `%USERPROFILE%\.local\bin` 生成 `agyp.cmd` 并将对应函数写入 PowerShell Profile。
+
+---
+
+## `agyp` 使用方式
+
+### 一、macOS 版（Keychain 快照 + PTY 自动接力）
+
+#### 1. 保存多账号快照
+先用 `agy` 登录第一个账号，执行 `agyp save` 将当前 macOS Keychain 中的登录凭证无损导出为本地 `0600` 权限快照（存放在 `~/.gemini/profiles/`）：
+```bash
+agyp save planner   # 规划专用账号
+# 退出并登录下一个账号后：
+agyp save exec1     # 执行号池 #1
+agyp save exec2     # 执行号池 #2
+```
+
+#### 2. 日常核心命令
+| 命令 | 说明 |
+| :--- | :--- |
+| `agyp status` | 查看当前激活角色、已识别的 `exec*` 号池及各快照文件更新时间 |
+| `agyp plan [args...]` | 切换至 `planner` 账号前台启动，退出时自动回写刷新后的凭证 |
+| `agyp exec [args...]` | 切到号池中下一个 `exec*` 账号启动；运行期间若检测到配额受限 / `HTTP 429`，自动优雅结束当前会话、切至下一个执行账号并注入续跑提示 |
+| `agyp exec1 [args...]` | 指定 `exec1` 启动，同样具备限额自动切号接力能力 |
+| `agyp relay` | 手动切到下一个 `exec*` 账号，并立即注入计划文件断点续跑指令 |
+| `agyp keepalive` | 轮询刷新所有已保存快照的凭证（并在结束后切回原激活角色） |
+
+#### 3. 配合双角色计划文件断点接力
+将 `templates/AGENTS.md` 复制到你的工作区根目录后：
+1. 用 `agyp plan` 规划任务并把计划写入 `plans/YYYY-MM-DD-<主题>.md`（每步带 `- [ ]` 勾选框）。
+2. 用 `agyp exec` 执行任务；每完成一步勾选 `[x]`，若中途触发限额，`agyp` 会自动切号并引导新账号读取 `git status -s` 与最新计划文件，跳过 `[x]` 直接从第一个 `[ ]` 继续执行。
+
+#### 4. macOS 常用环境变量
+| 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `AGY_BIN` | `agy` / `agyud` | 底层调用的 CLI 可执行文件名或绝对路径 |
+| `AGYP_PROFILE_DIR` | `~/.gemini/profiles` | 账号快照与锁文件目录（`0700`） |
+| `AGYP_PLANS_DIR` | `~/plans`（或 `~/gemini/plans`） | 自动接力读取计划文件的目录 |
+| `AGYP_RELAY_PROMPT` | 内置中文续跑指令 | 切号接力时自动注入的提示词 |
+| `AGY_PLAN_MODEL` | *(空)* | `agyp plan` 默认附加的 `--model` 参数 |
+| `AGY_EXEC_MODEL` | *(空)* | `agyp exec` / `keepalive` 默认附加的 `--model` 参数 |
+| `AGYP_RESET_AFTER_SEC` | `1800` | 单账号稳定运行超过该秒数后重置连续切号计数 |
+
+#### 5. 配置 macOS 定时保活（LaunchAgent）
+复制 `launchd/com.local.agyp-keepalive.plist.example` 到 `~/Library/LaunchAgents/com.local.agyp-keepalive.plist`，将 `__AGYP_BIN__` 与 `__USER_HOME__` 替换为实际路径后加载：
+```bash
+launchctl load ~/Library/LaunchAgents/com.local.agyp-keepalive.plist
+```
+默认每 3 天（`259200` 秒）自动执行一次 `agyp keepalive`，日志输出至 `/tmp/agyp-keepalive.log`。
+
+---
+
+### 二、Windows 版（`windows/agyp.ps1`）
+
+Windows 版将 `%USERPROFILE%\.gemini\` 中的凭证文件打包为 Base64 快照保存在 `%USERPROFILE%\.gemini\agyp-pool\`：
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `agyp save <name>` | 将当前已登录账号凭证打包保存为 `<name>.b64` |
+| `agyp use <name>` | 手动切换当前激活账号为指定快照 |
+| `agyp list` | 查看当前激活账号与号池内所有可用快照 |
+| `agyp run [args...]` | 按顺序使用号池账号执行，若当前账号非零退出则自动切换下一个账号重试 |
+
+---
+
+## 安全提醒
+- 本地账号快照（`~/.gemini/profiles/*.b64` 或 `%USERPROFILE%\.gemini\agyp-pool\*.b64`）包含敏感登录凭证，**切勿提交到任何 Git 仓库**。
+- 避免同时在多个终端并发运行 `agyp` 切号（macOS 版内置 `flock` 并发锁告警）。
