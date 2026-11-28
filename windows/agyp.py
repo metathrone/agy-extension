@@ -1,0 +1,1116 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import base64
+import ctypes
+from ctypes import wintypes
+from datetime import datetime
+import json
+import msvcrt
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+if sys.platform != "win32":
+    print("[agyp] 错误: 此脚本为 Windows 专用版本。", file=sys.stderr)
+    sys.exit(1)
+
+REAL_HOME = Path.home()
+PROFILE_DIR = REAL_HOME / ".gemini" / "profiles"
+STATE_FILE = PROFILE_DIR / ".current_role"
+LOCK_FILE = PROFILE_DIR / ".agyp.lock"
+PLANS_DIR = REAL_HOME / "gemini" / "plans"
+CRED_TARGET = os.environ.get("AGYP_CRED_TARGET", "gemini:antigravity")
+
+DEFAULT_RELAY_PROMPT = (
+    f"检查 git status -s 并读取 {PLANS_DIR} 下最新的计划文件，"
+    "跳过已标记 [x] 的步骤，从第一个未完成 [ ] 项继续执行。"
+)
+
+QUOTA_PATTERN = re.compile(
+    r"(Individual quota reached|"
+    r"Resource has been exhausted|"
+    r"RESOURCE_EXHAUSTED|"
+    r"quota exceeded|"
+    r"HTTP[/ ]+429\b|"
+    r"status(?:\s*code)?[:=\s]+429\b|"
+    r"error(?:\s*code)?[:=\s]+429\b|"
+    r"\b429\s+Too\s+Many\s+Requests\b)",
+    re.IGNORECASE,
+)
+
+ANSI_SGR_RE = re.compile(rb"\x1b\[[0-9;?]*m")
+ANSI_OTHER_RE = re.compile(
+    rb"\x1b\[[0-9;?]*[ -/]*[@-ln-~]"
+    rb"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    rb"|\x1bP.*?\x1b\\"
+    rb"|\x1b[@-Z\\-_]",
+    re.DOTALL,
+)
+
+TTY_RESET = (
+    b"\x1b[?1049l"
+    b"\x1b[?25h"
+    b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"
+    b"\x1b[?2004l"
+    b"\x1b[<u"
+    b"\x1b[0m"
+    b"\r\n"
+)
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+
+CRED_TYPE_GENERIC = 1
+CRED_PERSIST_LOCAL_MACHINE = 2
+ERROR_NOT_FOUND = 1168
+ERROR_OPERATION_ABORTED = 995
+CRYPTPROTECT_UI_FORBIDDEN = 0x1
+
+STD_INPUT_HANDLE = -10
+STD_OUTPUT_HANDLE = -11
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+ENABLE_PROCESSED_INPUT = 0x0001
+ENABLE_LINE_INPUT = 0x0002
+ENABLE_ECHO_INPUT = 0x0004
+ENABLE_VIRTUAL_TERMINAL_INPUT = 0x0200
+
+ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+DISABLE_NEWLINE_AUTO_RETURN = 0x0008
+
+PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016
+EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+CREATE_SUSPENDED = 0x00000004
+WAIT_OBJECT_0 = 0x00000000
+WAIT_TIMEOUT = 0x00000102
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+JobObjectExtendedLimitInformation = 9
+
+
+class FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+
+class CREDENTIAL_ATTRIBUTEW(ctypes.Structure):
+    _fields_ = [
+        ("Keyword", wintypes.LPWSTR),
+        ("Flags", wintypes.DWORD),
+        ("ValueSize", wintypes.DWORD),
+        ("Value", ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+
+
+class CREDENTIALW(ctypes.Structure):
+    _fields_ = [
+        ("Flags", wintypes.DWORD),
+        ("Type", wintypes.DWORD),
+        ("TargetName", wintypes.LPWSTR),
+        ("Comment", wintypes.LPWSTR),
+        ("LastWritten", FILETIME),
+        ("CredentialBlobSize", wintypes.DWORD),
+        ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+        ("Persist", wintypes.DWORD),
+        ("AttributeCount", wintypes.DWORD),
+        ("Attributes", ctypes.POINTER(CREDENTIAL_ATTRIBUTEW)),
+        ("TargetAlias", wintypes.LPWSTR),
+        ("UserName", wintypes.LPWSTR),
+    ]
+
+
+class DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+
+class SMALL_RECT(ctypes.Structure):
+    _fields_ = [
+        ("Left", ctypes.c_short),
+        ("Top", ctypes.c_short),
+        ("Right", ctypes.c_short),
+        ("Bottom", ctypes.c_short),
+    ]
+
+
+class COORD(ctypes.Structure):
+    _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+
+class CONSOLE_SCREEN_BUFFER_INFO(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", COORD),
+        ("dwCursorPosition", COORD),
+        ("wAttributes", wintypes.WORD),
+        ("srWindow", SMALL_RECT),
+        ("dwMaximumWindowSize", COORD),
+    ]
+
+
+class SECURITY_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [
+        ("nLength", wintypes.DWORD),
+        ("lpSecurityDescriptor", ctypes.c_void_p),
+        ("bInheritHandle", wintypes.BOOL),
+    ]
+
+
+class STARTUPINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("lpReserved", wintypes.LPWSTR),
+        ("lpDesktop", wintypes.LPWSTR),
+        ("lpTitle", wintypes.LPWSTR),
+        ("dwX", wintypes.DWORD),
+        ("dwY", wintypes.DWORD),
+        ("dwXSize", wintypes.DWORD),
+        ("dwYSize", wintypes.DWORD),
+        ("dwXCountChars", wintypes.DWORD),
+        ("dwYCountChars", wintypes.DWORD),
+        ("dwFillAttribute", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("wShowWindow", wintypes.WORD),
+        ("cbReserved2", wintypes.WORD),
+        ("lpReserved2", ctypes.POINTER(ctypes.c_ubyte)),
+        ("hStdInput", wintypes.HANDLE),
+        ("hStdOutput", wintypes.HANDLE),
+        ("hStdError", wintypes.HANDLE),
+    ]
+
+
+class STARTUPINFOEXW(ctypes.Structure):
+    _fields_ = [("StartupInfo", STARTUPINFOW), ("lpAttributeList", ctypes.c_void_p)]
+
+
+class PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", wintypes.HANDLE),
+        ("hThread", wintypes.HANDLE),
+        ("dwProcessId", wintypes.DWORD),
+        ("dwThreadId", wintypes.DWORD),
+    ]
+
+
+class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", ctypes.c_size_t),
+    ]
+
+
+class IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+advapi32.CredReadW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.POINTER(CREDENTIALW))]
+advapi32.CredReadW.restype = wintypes.BOOL
+advapi32.CredWriteW.argtypes = [ctypes.POINTER(CREDENTIALW), wintypes.DWORD]
+advapi32.CredWriteW.restype = wintypes.BOOL
+advapi32.CredFree.argtypes = [ctypes.c_void_p]
+advapi32.CredFree.restype = None
+
+crypt32.CryptProtectData.argtypes = [ctypes.POINTER(DATA_BLOB), wintypes.LPCWSTR, ctypes.POINTER(DATA_BLOB), ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(DATA_BLOB)]
+crypt32.CryptProtectData.restype = wintypes.BOOL
+crypt32.CryptUnprotectData.argtypes = [ctypes.POINTER(DATA_BLOB), ctypes.POINTER(wintypes.LPWSTR), ctypes.POINTER(DATA_BLOB), ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(DATA_BLOB)]
+crypt32.CryptUnprotectData.restype = wintypes.BOOL
+
+kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+kernel32.LocalFree.restype = ctypes.c_void_p
+kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+kernel32.GetStdHandle.restype = wintypes.HANDLE
+kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+kernel32.GetConsoleMode.restype = wintypes.BOOL
+kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.SetConsoleMode.restype = wintypes.BOOL
+kernel32.GetConsoleCP.argtypes = []
+kernel32.GetConsoleCP.restype = wintypes.UINT
+kernel32.SetConsoleCP.argtypes = [wintypes.UINT]
+kernel32.SetConsoleCP.restype = wintypes.BOOL
+kernel32.GetConsoleOutputCP.argtypes = []
+kernel32.GetConsoleOutputCP.restype = wintypes.UINT
+kernel32.SetConsoleOutputCP.argtypes = [wintypes.UINT]
+kernel32.SetConsoleOutputCP.restype = wintypes.BOOL
+kernel32.GetConsoleScreenBufferInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(CONSOLE_SCREEN_BUFFER_INFO)]
+kernel32.GetConsoleScreenBufferInfo.restype = wintypes.BOOL
+kernel32.CreatePipe.argtypes = [ctypes.POINTER(wintypes.HANDLE), ctypes.POINTER(wintypes.HANDLE), ctypes.POINTER(SECURITY_ATTRIBUTES), wintypes.DWORD]
+kernel32.CreatePipe.restype = wintypes.BOOL
+kernel32.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+kernel32.ReadFile.restype = wintypes.BOOL
+kernel32.WriteFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+kernel32.WriteFile.restype = wintypes.BOOL
+kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+kernel32.CancelIoEx.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.WaitForSingleObject.restype = wintypes.DWORD
+kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+kernel32.ResumeThread.restype = wintypes.DWORD
+kernel32.InitializeProcThreadAttributeList.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_size_t)]
+kernel32.InitializeProcThreadAttributeList.restype = wintypes.BOOL
+kernel32.UpdateProcThreadAttribute.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+kernel32.UpdateProcThreadAttribute.restype = wintypes.BOOL
+kernel32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+kernel32.DeleteProcThreadAttributeList.restype = None
+kernel32.CreateProcessW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(STARTUPINFOEXW), ctypes.POINTER(PROCESS_INFORMATION)]
+kernel32.CreateProcessW.restype = wintypes.BOOL
+kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+kernel32.SetInformationJobObject.restype = wintypes.BOOL
+kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+kernel32.TerminateJobObject.restype = wintypes.BOOL
+
+HAS_CONPTY = hasattr(kernel32, "CreatePseudoConsole")
+if HAS_CONPTY:
+    kernel32.CreatePseudoConsole.argtypes = [wintypes.DWORD, wintypes.HANDLE, wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    kernel32.CreatePseudoConsole.restype = ctypes.c_long
+    kernel32.ResizePseudoConsole.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.ResizePseudoConsole.restype = ctypes.c_long
+    kernel32.ClosePseudoConsole.argtypes = [wintypes.HANDLE]
+    kernel32.ClosePseudoConsole.restype = None
+
+
+def pack_coord(cols: int, rows: int) -> int:
+    cols = max(20, min(cols, 32767))
+    rows = max(5, min(rows, 32767))
+    return ((rows & 0xFFFF) << 16) | (cols & 0xFFFF)
+
+
+def safe_close_handle(handle) -> None:
+    if handle and handle != INVALID_HANDLE_VALUE:
+        kernel32.CloseHandle(handle)
+
+
+def dpapi_protect(data: bytes) -> bytes:
+    if not data:
+        return b""
+    buf = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+    in_blob = DATA_BLOB(len(data), buf)
+    out_blob = DATA_BLOB()
+    ok = crypt32.CryptProtectData(ctypes.byref(in_blob), "agyp-profile", None, None, None, CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out_blob))
+    if not ok:
+        raise OSError(f"CryptProtectData 失败 (WinError {ctypes.get_last_error()})")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def dpapi_unprotect(data: bytes) -> bytes:
+    if not data:
+        return b""
+    buf = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+    in_blob = DATA_BLOB(len(data), buf)
+    out_blob = DATA_BLOB()
+    ok = crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out_blob))
+    if not ok:
+        raise OSError(f"CryptUnprotectData 失败 (WinError {ctypes.get_last_error()})")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def wincred_read(target_name: str = CRED_TARGET) -> dict | None:
+    pcred = ctypes.POINTER(CREDENTIALW)()
+    ok = advapi32.CredReadW(target_name, CRED_TYPE_GENERIC, 0, ctypes.byref(pcred))
+    if not ok:
+        err = ctypes.get_last_error()
+        if err == ERROR_NOT_FOUND:
+            return None
+        raise OSError(f"CredReadW 失败 (WinError {err})")
+    try:
+        cred = pcred.contents
+        raw_blob = ctypes.string_at(cred.CredentialBlob, cred.CredentialBlobSize) if cred.CredentialBlobSize > 0 and cred.CredentialBlob else b""
+        return {
+            "target_name": cred.TargetName or target_name,
+            "user_name": cred.UserName or "antigravity",
+            "comment": cred.Comment or "",
+            "target_alias": cred.TargetAlias or "",
+            "persist": int(cred.Persist or CRED_PERSIST_LOCAL_MACHINE),
+            "raw_blob": raw_blob,
+        }
+    finally:
+        advapi32.CredFree(pcred)
+
+
+def wincred_write(entry: dict) -> None:
+    raw_blob: bytes = entry["raw_blob"]
+    if not raw_blob:
+        raise ValueError("凭据内容为空，拒绝写入 Credential Manager")
+    blob_buf = (ctypes.c_ubyte * len(raw_blob)).from_buffer_copy(raw_blob)
+    cred = CREDENTIALW()
+    cred.Flags = 0
+    cred.Type = CRED_TYPE_GENERIC
+    cred.TargetName = entry.get("target_name") or CRED_TARGET
+    cred.Comment = entry.get("comment") or None
+    cred.CredentialBlobSize = len(raw_blob)
+    cred.CredentialBlob = blob_buf
+    cred.Persist = int(entry.get("persist") or CRED_PERSIST_LOCAL_MACHINE)
+    cred.AttributeCount = 0
+    cred.Attributes = None
+    cred.TargetAlias = entry.get("target_alias") or None
+    cred.UserName = entry.get("user_name") or "antigravity"
+    if not advapi32.CredWriteW(ctypes.byref(cred), 0):
+        raise OSError(f"CredWriteW 失败 (WinError {ctypes.get_last_error()})")
+
+
+def ensure_profile_dir() -> None:
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def natural_key(name: str):
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", name)]
+
+
+def get_executors() -> list[str]:
+    if not PROFILE_DIR.exists():
+        return []
+    return sorted([p.stem for p in PROFILE_DIR.glob("exec*.json")], key=natural_key)
+
+
+def read_state() -> str:
+    try:
+        return STATE_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def write_state(role: str) -> None:
+    STATE_FILE.write_text(f"{role}\n", encoding="utf-8")
+
+
+def acquire_lock_with_warning():
+    ensure_profile_dir()
+    if not LOCK_FILE.exists() or LOCK_FILE.stat().st_size == 0:
+        LOCK_FILE.write_bytes(b"0")
+    fh = open(LOCK_FILE, "r+b")
+    locked = False
+    try:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        locked = True
+    except OSError:
+        print("[agyp] 警告: 检测到另一个 agyp 会话正在运行，并发切号可能导致 Windows 凭据互相覆盖。", file=sys.stderr)
+    return fh, locked
+
+
+def release_lock(fh, locked: bool) -> None:
+    if locked:
+        try:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+    try:
+        fh.close()
+    except OSError:
+        pass
+
+
+def save_token(role: str) -> None:
+    ensure_profile_dir()
+    entry = wincred_read(CRED_TARGET)
+    if not entry or not entry["raw_blob"]:
+        print(f"[agyp] 错误: Windows 凭据管理器中未找到 '{CRED_TARGET}'，请先在 agy 中完成登录。", file=sys.stderr)
+        sys.exit(1)
+    protected = dpapi_protect(entry["raw_blob"])
+    payload = {
+        "format": "win-dpapi-v1",
+        "target_name": entry["target_name"],
+        "user_name": entry["user_name"],
+        "comment": entry["comment"],
+        "target_alias": entry["target_alias"],
+        "persist": entry["persist"],
+        "blob_b64": base64.b64encode(protected).decode("ascii"),
+        "saved_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    token_file = PROFILE_DIR / f"{role}.json"
+    token_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    write_state(role)
+    print(f"[agyp] 已通过 DPAPI 无损保存快照: {role} ({token_file})")
+
+
+def apply_token(role: str) -> None:
+    ensure_profile_dir()
+    token_file = PROFILE_DIR / f"{role}.json"
+    if not token_file.is_file():
+        print(f"[agyp] 错误: 未找到 {token_file}，请先登录该账号并执行 agyp save {role}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        payload = json.loads(token_file.read_text(encoding="utf-8"))
+        enc = base64.b64decode(payload["blob_b64"])
+        raw_blob = dpapi_unprotect(enc) if payload.get("format") == "win-dpapi-v1" else enc
+        wincred_write({
+            "target_name": payload.get("target_name") or CRED_TARGET,
+            "user_name": payload.get("user_name") or "antigravity",
+            "comment": payload.get("comment") or "",
+            "target_alias": payload.get("target_alias") or "",
+            "persist": int(payload.get("persist") or CRED_PERSIST_LOCAL_MACHINE),
+            "raw_blob": raw_blob,
+        })
+    except Exception as exc:
+        print(f"[agyp] 错误: 恢复凭据快照 {token_file} 失败: {exc}", file=sys.stderr)
+        sys.exit(1)
+    write_state(role)
+
+
+def sync_back_token(role: str) -> None:
+    try:
+        entry = wincred_read(CRED_TARGET)
+    except OSError:
+        return
+    if not entry or not entry["raw_blob"]:
+        return
+    try:
+        protected = dpapi_protect(entry["raw_blob"])
+        payload = {
+            "format": "win-dpapi-v1",
+            "target_name": entry["target_name"],
+            "user_name": entry["user_name"],
+            "comment": entry["comment"],
+            "target_alias": entry["target_alias"],
+            "persist": entry["persist"],
+            "blob_b64": base64.b64encode(protected).decode("ascii"),
+            "saved_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        (PROFILE_DIR / f"{role}.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def next_executor_after(base_role: str) -> str:
+    executors = get_executors()
+    if not executors:
+        print("[agyp] 错误: 未找到任何 exec*.json，请先执行 agyp save exec1", file=sys.stderr)
+        sys.exit(1)
+    if base_role in executors:
+        return executors[(executors.index(base_role) + 1) % len(executors)]
+    return executors[0]
+
+
+def resolve_pwsh() -> str:
+    env_pwsh = os.environ.get("AGYP_PWSH", "").strip()
+    if env_pwsh and Path(env_pwsh).is_file():
+        return env_pwsh
+    found = shutil.which("pwsh") or shutil.which("pwsh.exe")
+    if found:
+        return found
+    candidates = [
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "PowerShell" / "7" / "pwsh.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "PowerShell" / "7-preview" / "pwsh.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WindowsApps" / "pwsh.exe",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return shutil.which("powershell.exe") or "pwsh.exe"
+
+
+def ensure_ps1_utf8_bom(ps1_path: Path) -> None:
+    try:
+        raw = ps1_path.read_bytes()
+        if not raw.startswith(b"\xef\xbb\xbf"):
+            raw.decode("utf-8")
+            ps1_path.write_bytes(b"\xef\xbb\xbf" + raw)
+    except (OSError, UnicodeDecodeError):
+        pass
+
+
+def resolve_agy_target() -> Path:
+    configured = os.environ.get("AGY_BIN", "agyud").strip()
+    search_dirs = [REAL_HOME / ".local" / "bin", REAL_HOME / "gemini" / "tools"]
+    p = Path(configured)
+    if p.is_file():
+        return p.resolve()
+    found = shutil.which(configured)
+    if found:
+        return Path(found).resolve()
+    exts = (".exe", ".ps1", ".cmd", ".bat") if not p.suffix else (p.suffix,)
+    base_name = p.stem if p.suffix else configured
+    for directory in search_dirs:
+        for ext in exts:
+            cand = directory / f"{base_name}{ext}"
+            if cand.is_file():
+                return cand.resolve()
+    if configured == "agyud":
+        agy_fallback = shutil.which("agy") or shutil.which("agy.exe")
+        if agy_fallback:
+            print(f"[agyp] 提示: 未找到 agyud，已回退至 {agy_fallback}（如需自定义请设置 $env:AGY_BIN）。", file=sys.stderr)
+            return Path(agy_fallback).resolve()
+    print(f"[agyp] 错误: 找不到可执行目标 '{configured}'，请检查 PATH 或设置 $env:AGY_BIN。", file=sys.stderr)
+    sys.exit(1)
+
+
+def build_launch_cmd(target: Path, args: list[str]) -> list[str]:
+    suffix = target.suffix.lower()
+    if suffix == ".ps1":
+        ensure_ps1_utf8_bom(target)
+        return [resolve_pwsh(), "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(target), *args]
+    if suffix in (".cmd", ".bat"):
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", str(target), *args]
+    return [str(target), *args]
+
+
+def has_model_flag(args: list[str]) -> bool:
+    return any(arg in ("-m", "--model") or arg.startswith("--model=") for arg in args)
+
+
+def get_console_size(h_stdout) -> tuple[int, int]:
+    csbi = CONSOLE_SCREEN_BUFFER_INFO()
+    if kernel32.GetConsoleScreenBufferInfo(h_stdout, ctypes.byref(csbi)):
+        cols = csbi.srWindow.Right - csbi.srWindow.Left + 1
+        rows = csbi.srWindow.Bottom - csbi.srWindow.Top + 1
+        if cols > 0 and rows > 0:
+            return cols, rows
+    sz = shutil.get_terminal_size((120, 30))
+    return sz.columns, sz.lines
+
+
+def write_handle_all(handle, data: bytes) -> bool:
+    if not data:
+        return True
+    buf = (ctypes.c_char * len(data)).from_buffer_copy(data)
+    written_total = 0
+    total = len(data)
+    written = wintypes.DWORD(0)
+    while written_total < total:
+        ok = kernel32.WriteFile(handle, ctypes.byref(buf, written_total), total - written_total, ctypes.byref(written), None)
+        if not ok or written.value == 0:
+            return False
+        written_total += written.value
+    return True
+
+
+def clean_ansi(buf: bytes) -> str:
+    no_sgr = ANSI_SGR_RE.sub(b"", buf)
+    plain = ANSI_OTHER_RE.sub(b" ", no_sgr).decode("utf-8", errors="ignore")
+    return re.sub(r"\s+", " ", plain)
+
+
+def create_kill_on_close_job():
+    h_job = kernel32.CreateJobObjectW(None, None)
+    if not h_job:
+        return None
+    info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    kernel32.SetInformationJobObject(h_job, JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info))
+    return h_job
+
+
+KITTY_CSI_U_RE = re.compile(rb"\x1b\[(\d+(?::\d*)*);(\d+)(?::(\d+))?u")
+MODIFY_OTHER_KEYS_RE = re.compile(rb"\x1b\[27;(\d+);(\d+)~")
+WIN32_INPUT_RE = re.compile(rb"\x1b\[(\d*);(\d*);(\d*);(\d*);(\d*);(\d*)_")
+INCOMPLETE_CSI_TAIL_RE = re.compile(rb"\x1b\[[0-9:;?]*$")
+
+
+def map_ctrl_code(code: int) -> bytes | None:
+    if 97 <= code <= 122 or 65 <= code <= 90:
+        return bytes([code & 0x1F])
+    return {
+        32: b"\x00",
+        64: b"\x00",
+        91: b"\x1b",
+        92: b"\x1c",
+        93: b"\x1d",
+        94: b"\x1e",
+        95: b"\x1f",
+        45: b"\x1f",
+        47: b"\x1f",
+    }.get(code)
+
+
+def normalize_vt_input(data: bytes) -> tuple[bytes, int]:
+    presses = data.count(b"\x03")
+
+    def repl_kitty(m: re.Match[bytes]) -> bytes:
+        nonlocal presses
+        codes = [int(x) for x in m.group(1).split(b":") if x]
+        if not codes:
+            return m.group(0)
+        mod = int(m.group(2))
+        event_type = int(m.group(3)) if m.group(3) else 1
+        mask = (mod - 1) & 0x3F
+        if event_type == 3:
+            return b""
+        if mask in (4, 6):
+            ctrl_byte = None
+            for c in codes:
+                ctrl_byte = map_ctrl_code(c)
+                if ctrl_byte is not None:
+                    break
+            if ctrl_byte is not None:
+                if mask == 4 and ctrl_byte == b"\x03" and event_type == 1:
+                    presses += 1
+                return (b"\x1b" + ctrl_byte) if mask == 6 else ctrl_byte
+        elif mask == 1 and codes[0] == 9:
+            return b"\x1b[Z"
+        elif mask == 0:
+            plain = {13: b"\r", 9: b"\t", 27: b"\x1b", 127: b"\x7f"}.get(codes[0])
+            if plain is not None:
+                return plain
+        return m.group(0)
+
+    def repl_mok(m: re.Match[bytes]) -> bytes:
+        nonlocal presses
+        mask = (int(m.group(1)) - 1) & 0x3F
+        keycode = int(m.group(2))
+        if mask in (4, 6):
+            ctrl_byte = map_ctrl_code(keycode)
+            if ctrl_byte is not None:
+                if mask == 4 and ctrl_byte == b"\x03":
+                    presses += 1
+                return (b"\x1b" + ctrl_byte) if mask == 6 else ctrl_byte
+        elif mask == 1 and keycode == 9:
+            return b"\x1b[Z"
+        return m.group(0)
+
+    def repl_win32(m: re.Match[bytes]) -> bytes:
+        nonlocal presses
+        vk = int(m.group(1) or 0)
+        uc = int(m.group(3) or 0)
+        kd = int(m.group(4) or 0)
+        cs = int(m.group(5) or 0)
+        rc = max(1, int(m.group(6) or 1))
+        has_ctrl = (cs & 0x000C) != 0
+        has_alt = (cs & 0x0003) != 0
+        has_shift = (cs & 0x0010) != 0
+        if has_ctrl and not has_shift:
+            ctrl_byte = bytes([uc]) if 1 <= uc <= 31 else map_ctrl_code(vk)
+            if ctrl_byte is not None:
+                if kd == 0:
+                    return b""
+                if not has_alt and ctrl_byte == b"\x03":
+                    presses += rc
+                unit = (b"\x1b" + ctrl_byte) if has_alt else ctrl_byte
+                return unit * rc
+        elif has_shift and not has_ctrl and not has_alt and vk == 9:
+            return (b"\x1b[Z" * rc) if kd == 1 else b""
+        return m.group(0)
+
+    out = KITTY_CSI_U_RE.sub(repl_kitty, data)
+    out = MODIFY_OTHER_KEYS_RE.sub(repl_mok, out)
+    out = WIN32_INPUT_RE.sub(repl_win32, out)
+    return out, presses
+
+
+def run_conpty_session(cmd: list[str]) -> tuple[bool, float]:
+    h_stdin = kernel32.GetStdHandle(STD_INPUT_HANDLE)
+    h_stdout = kernel32.GetStdHandle(STD_OUTPUT_HANDLE)
+    orig_in_mode = wintypes.DWORD(0)
+    orig_out_mode = wintypes.DWORD(0)
+    is_console = bool(
+        HAS_CONPTY
+        and kernel32.GetConsoleMode(h_stdin, ctypes.byref(orig_in_mode))
+        and kernel32.GetConsoleMode(h_stdout, ctypes.byref(orig_out_mode))
+    )
+
+    if not is_console:
+        start = time.monotonic()
+        try:
+            subprocess.run(cmd)
+        except KeyboardInterrupt:
+            pass
+        return False, time.monotonic() - start
+
+    orig_in_cp = kernel32.GetConsoleCP()
+    orig_out_cp = kernel32.GetConsoleOutputCP()
+
+    pty_in_read = wintypes.HANDLE()
+    pty_in_write = wintypes.HANDLE()
+    pty_out_read = wintypes.HANDLE()
+    pty_out_write = wintypes.HANDLE()
+    h_pc = wintypes.HANDLE()
+    h_job = None
+    pi = PROCESS_INFORMATION()
+    attr_initialized = False
+    attr_buf = None
+
+    sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), None, False)
+    if not kernel32.CreatePipe(ctypes.byref(pty_in_read), ctypes.byref(pty_in_write), ctypes.byref(sa), 0):
+        raise OSError(f"CreatePipe(in) 失败: WinError {ctypes.get_last_error()}")
+    if not kernel32.CreatePipe(ctypes.byref(pty_out_read), ctypes.byref(pty_out_write), ctypes.byref(sa), 0):
+        safe_close_handle(pty_in_read)
+        safe_close_handle(pty_in_write)
+        raise OSError(f"CreatePipe(out) 失败: WinError {ctypes.get_last_error()}")
+
+    cols, rows = get_console_size(h_stdout)
+    hr = kernel32.CreatePseudoConsole(pack_coord(cols, rows), pty_in_read, pty_out_write, 0, ctypes.byref(h_pc))
+    if hr != 0:
+        for h in (pty_in_read, pty_in_write, pty_out_read, pty_out_write):
+            safe_close_handle(h)
+        raise OSError(f"CreatePseudoConsole 失败: HRESULT 0x{hr & 0xFFFFFFFF:08X}")
+
+    try:
+        attr_size = ctypes.c_size_t(0)
+        kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+        attr_buf = ctypes.create_string_buffer(attr_size.value)
+        if not kernel32.InitializeProcThreadAttributeList(attr_buf, 1, 0, ctypes.byref(attr_size)):
+            raise OSError(f"InitializeProcThreadAttributeList 失败: WinError {ctypes.get_last_error()}")
+        attr_initialized = True
+
+        if not kernel32.UpdateProcThreadAttribute(attr_buf, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, h_pc, ctypes.sizeof(wintypes.HANDLE), None, None):
+            raise OSError(f"UpdateProcThreadAttribute 失败: WinError {ctypes.get_last_error()}")
+
+        si = STARTUPINFOEXW()
+        si.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+        si.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
+
+        cmdline_buf = ctypes.create_unicode_buffer(subprocess.list2cmdline(cmd))
+        ok = kernel32.CreateProcessW(
+            None, cmdline_buf, None, None, False,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
+            None, os.getcwd(), ctypes.byref(si), ctypes.byref(pi),
+        )
+        if not ok:
+            raise OSError(f"CreateProcessW 失败 ({cmd[0]}): WinError {ctypes.get_last_error()}")
+
+        h_job = create_kill_on_close_job()
+        if h_job:
+            kernel32.AssignProcessToJobObject(h_job, pi.hProcess)
+        kernel32.ResumeThread(pi.hThread)
+    except Exception:
+        if attr_initialized and attr_buf is not None:
+            kernel32.DeleteProcThreadAttributeList(attr_buf)
+        kernel32.ClosePseudoConsole(h_pc)
+        for h in (pty_in_read, pty_in_write, pty_out_read, pty_out_write, h_job):
+            safe_close_handle(h)
+        raise
+
+    if attr_initialized and attr_buf is not None:
+        kernel32.DeleteProcThreadAttributeList(attr_buf)
+
+    safe_close_handle(pty_in_read)
+    safe_close_handle(pty_out_write)
+
+    kernel32.SetConsoleCP(65001)
+    kernel32.SetConsoleOutputCP(65001)
+    new_in_mode = (orig_in_mode.value & ~(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | 0x0010 | 0x0008)) | ENABLE_VIRTUAL_TERMINAL_INPUT
+    kernel32.SetConsoleMode(h_stdin, new_in_mode)
+
+    new_out_mode = orig_out_mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN
+    if not kernel32.SetConsoleMode(h_stdout, new_out_mode):
+        kernel32.SetConsoleMode(h_stdout, orig_out_mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+
+    stop_input = threading.Event()
+    stop_output_display = threading.Event()
+    quota_hit_event = threading.Event()
+    user_abort_event = threading.Event()
+    start_time = time.monotonic()
+    debug_input = os.environ.get("AGYP_DEBUG_INPUT", "").strip() == "1"
+    debug_log = PROFILE_DIR / "input_debug.log"
+    tail_lock = threading.Lock()
+    tail_buf = bytearray()
+    tail_dirty = False
+
+    def output_pump() -> None:
+        nonlocal tail_dirty
+        buf = (ctypes.c_char * 16384)()
+        n_read = wintypes.DWORD(0)
+        while True:
+            ok = kernel32.ReadFile(pty_out_read, buf, 16384, ctypes.byref(n_read), None)
+            if not ok or n_read.value == 0:
+                break
+            chunk = bytes(buf[: n_read.value])
+            if not stop_output_display.is_set():
+                write_handle_all(h_stdout, chunk)
+                with tail_lock:
+                    tail_buf.extend(chunk)
+                    if len(tail_buf) > 8192:
+                        del tail_buf[:-8192]
+                    tail_dirty = True
+
+    def input_pump() -> None:
+        ibuf = (ctypes.c_char * 1024)()
+        n_read = wintypes.DWORD(0)
+        last_ctrl_c = 0.0
+        esc_buf = b""
+        while not stop_input.is_set():
+            ok = kernel32.ReadFile(h_stdin, ibuf, 1024, ctypes.byref(n_read), None)
+            if not ok:
+                err = ctypes.get_last_error()
+                if err == ERROR_OPERATION_ABORTED or stop_input.is_set():
+                    break
+                break
+            if n_read.value == 0:
+                continue
+            raw = bytes(ibuf[: n_read.value])
+            if not esc_buf and b"\x03" not in raw and b"\x1b" not in raw:
+                forward_chunk = raw
+                presses = 0
+            else:
+                combined = esc_buf + raw
+                tail_m = INCOMPLETE_CSI_TAIL_RE.search(combined)
+                if tail_m and len(tail_m.group(0)) < 32:
+                    parse_chunk = combined[: tail_m.start()]
+                    esc_buf = tail_m.group(0)
+                else:
+                    parse_chunk = combined
+                    esc_buf = b""
+                forward_chunk, presses = normalize_vt_input(parse_chunk)
+
+            if debug_input:
+                try:
+                    with open(debug_log, "a", encoding="utf-8") as df:
+                        df.write(f"{time.time():.3f} presses={presses} raw={raw!r} fwd={forward_chunk!r}\n")
+                except OSError:
+                    pass
+
+            if presses > 0:
+                now = time.monotonic()
+                if presses >= 2 or (now - last_ctrl_c) <= 1.5:
+                    if forward_chunk:
+                        write_handle_all(pty_in_write, forward_chunk)
+                    user_abort_event.set()
+                    stop_output_display.set()
+                    break
+                last_ctrl_c = now
+
+            if forward_chunk and not write_handle_all(pty_in_write, forward_chunk):
+                break
+
+    out_thread = threading.Thread(target=output_pump, daemon=True)
+    in_thread = threading.Thread(target=input_pump, daemon=True)
+    out_thread.start()
+    in_thread.start()
+
+    last_size = (cols, rows)
+    last_quota_scan = 0.0
+    try:
+        while True:
+            wait_res = kernel32.WaitForSingleObject(pi.hProcess, 50)
+            if wait_res == WAIT_OBJECT_0:
+                break
+            if user_abort_event.is_set():
+                break
+            now = time.monotonic()
+            if (now - start_time) >= 3.0 and (now - last_quota_scan) >= 0.25:
+                snapshot = None
+                with tail_lock:
+                    if tail_dirty:
+                        snapshot = bytes(tail_buf)
+                        tail_dirty = False
+                if snapshot is not None:
+                    last_quota_scan = now
+                    if QUOTA_PATTERN.search(clean_ansi(snapshot)):
+                        quota_hit_event.set()
+                        stop_output_display.set()
+                        break
+            cur_size = get_console_size(h_stdout)
+            if cur_size != last_size:
+                kernel32.ResizePseudoConsole(h_pc, pack_coord(cur_size[0], cur_size[1]))
+                last_size = cur_size
+    finally:
+        stop_input.set()
+        cancel_deadline = time.monotonic() + 1.0
+        while in_thread.is_alive() and time.monotonic() < cancel_deadline:
+            kernel32.CancelIoEx(h_stdin, None)
+            in_thread.join(timeout=0.05)
+
+        safe_close_handle(pty_in_write)
+        kernel32.ClosePseudoConsole(h_pc)
+
+        wait_ms = 2000 if quota_hit_event.is_set() else (1500 if user_abort_event.is_set() else 500)
+        if kernel32.WaitForSingleObject(pi.hProcess, wait_ms) == WAIT_TIMEOUT:
+            if h_job:
+                kernel32.TerminateJobObject(h_job, 1)
+            kernel32.WaitForSingleObject(pi.hProcess, 2000)
+        elif h_job:
+            kernel32.TerminateJobObject(h_job, 0)
+
+        out_thread.join(timeout=1.5)
+        for h in (pty_out_read, pi.hThread, pi.hProcess, h_job):
+            safe_close_handle(h)
+
+        kernel32.SetConsoleMode(h_stdin, orig_in_mode.value)
+        kernel32.SetConsoleMode(h_stdout, orig_out_mode.value)
+        if orig_in_cp:
+            kernel32.SetConsoleCP(orig_in_cp)
+        if orig_out_cp:
+            kernel32.SetConsoleOutputCP(orig_out_cp)
+
+        if quota_hit_event.is_set() or user_abort_event.is_set():
+            write_handle_all(h_stdout, TTY_RESET)
+
+    return quota_hit_event.is_set(), time.monotonic() - start_time
+
+
+def run_with_auto_relay(start_role: str, initial_args: list[str]) -> None:
+    target = resolve_agy_target()
+    exec_model = os.environ.get("AGY_EXEC_MODEL", "").strip()
+    try:
+        reset_after_sec = float(os.environ.get("AGYP_RESET_AFTER_SEC", "1800"))
+    except ValueError:
+        reset_after_sec = 1800.0
+
+    current_role = start_role
+    current_args = list(initial_args)
+    consecutive_rotations = 0
+
+    while True:
+        apply_token(current_role)
+        executors = get_executors()
+        max_rotations = max(len(executors), 1)
+        print(f"[agyp] 启动执行角色: {current_role} (号池可用: {max_rotations})", flush=True)
+
+        role_args = list(current_args)
+        if exec_model and not has_model_flag(role_args):
+            role_args = ["--model", exec_model, *role_args]
+        cmd = build_launch_cmd(target, role_args)
+
+        quota_hit, elapsed = run_conpty_session(cmd)
+        sync_back_token(current_role)
+
+        if not quota_hit:
+            break
+
+        if elapsed >= reset_after_sec:
+            consecutive_rotations = 0
+
+        consecutive_rotations += 1
+        if consecutive_rotations >= max_rotations:
+            print(f"[agyp] 号池内全部 {max_rotations} 个执行账号均已触发限额，停止自动接力。", file=sys.stderr)
+            sys.exit(1)
+
+        next_role = next_executor_after(current_role)
+        print(f"[agyp] 检测到 {current_role} 配额受限，自动切换至 {next_role} 并注入续跑指令...", file=sys.stderr, flush=True)
+        current_role = next_role
+        current_args = [DEFAULT_RELAY_PROMPT]
+        time.sleep(1.0)
+
+
+def run_planner(args: list[str]) -> None:
+    target = resolve_agy_target()
+    plan_model = os.environ.get("AGY_PLAN_MODEL", "").strip()
+    apply_token("planner")
+    print("[agyp] 启动规划角色: planner", flush=True)
+    role_args = list(args)
+    if plan_model and not has_model_flag(role_args):
+        role_args = ["--model", plan_model, *role_args]
+    try:
+        subprocess.run(build_launch_cmd(target, role_args))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sync_back_token("planner")
+
+
+def run_keepalive() -> None:
+    target = resolve_agy_target()
+    exec_model = os.environ.get("AGY_EXEC_MODEL", "").strip()
+    prev_role = read_state() or "planner"
+    profiles = sorted(PROFILE_DIR.glob("*.json"), key=lambda p: natural_key(p.stem))
+    if not profiles:
+        print("[keepalive] 暂无 .json 快照文件")
+        return
+    for f in profiles:
+        role = f.stem
+        apply_token(role)
+        role_args = ["--model", exec_model, "-p", "reply ok"] if exec_model else ["-p", "reply ok"]
+        subprocess.run(build_launch_cmd(target, role_args), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        sync_back_token(role)
+        print(f"[keepalive] {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} 已刷新: {role}")
+    if (PROFILE_DIR / f"{prev_role}.json").is_file():
+        apply_token(prev_role)
+
+
+def show_status() -> None:
+    current = read_state() or "未知"
+    executors = get_executors()
+    print(f"当前激活角色: {current}")
+    print(f"凭据目标条目: {CRED_TARGET}")
+    print(f"已识别的执行号池: {' '.join(executors) if executors else '(无)'}")
+    profiles = sorted(PROFILE_DIR.glob("*.json"), key=lambda p: natural_key(p.stem))
+    if not profiles:
+        print("暂无 .json 快照文件")
+        return
+    for p in profiles:
+        st = p.stat()
+        print(f"  {p.name:<18} {st.st_size:>6} B   {datetime.fromtimestamp(st.st_mtime).strftime('%Y-%m-%d %H:%M')}")
+
+
+def show_usage() -> None:
+    print(
+        "用法:\n"
+        "  agyp save <角色名>        # 保存当前 Credential Manager 凭据为 DPAPI 快照 (planner / exec1 / exec2...)\n"
+        "  agyp plan [args...]       # 切换至 planner 前台启动\n"
+        "  agyp exec [args...]       # 切到下一个 exec 账号空白启动，触发限额自动切号接力\n"
+        "  agyp exec1 [args...]      # 指定 exec 账号空白启动，触发限额自动切号接力\n"
+        "  agyp relay                # 切到下一个 exec 账号并立即注入 plans 续跑指令\n"
+        "  agyp keepalive            # 轮询刷新所有快照凭据\n"
+        "  agyp status               # 查看当前角色与号池状态"
+    )
+
+
+def main() -> None:
+    ensure_profile_dir()
+    args = sys.argv[1:]
+    mode = args[0] if args else "status"
+    rest = args[1:]
+
+    if mode == "save":
+        if not rest:
+            print("用法: agyp save <planner|exec1|exec2|...>", file=sys.stderr)
+            sys.exit(1)
+        save_token(rest[0])
+        return
+    if mode == "status":
+        show_status()
+        return
+    if mode in ("-h", "--help", "help"):
+        show_usage()
+        return
+
+    fh, locked = acquire_lock_with_warning()
+    try:
+        if mode in ("plan", "planner"):
+            run_planner(rest)
+        elif mode in ("exec", "auto"):
+            run_with_auto_relay(next_executor_after(read_state()), rest)
+        elif mode == "relay":
+            run_with_auto_relay(next_executor_after(read_state()), [DEFAULT_RELAY_PROMPT, *rest])
+        elif mode.startswith("exec"):
+            run_with_auto_relay(mode, rest)
+        elif mode == "keepalive":
+            run_keepalive()
+        else:
+            show_usage()
+            sys.exit(1)
+    finally:
+        release_lock(fh, locked)
+
+
+if __name__ == "__main__":
+    main()
