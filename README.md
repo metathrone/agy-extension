@@ -28,7 +28,7 @@ agy-extension/
 
 ### macOS
 ```bash
-git clone [https://github.com/metathrone/agy-extension.git](https://github.com/metathrone/agy-extension.git)
+git clone https://github.com/metathrone/agy-extension.git
 cd agy-extension
 ./unix/install.sh
 ```
@@ -39,7 +39,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ### Windows 10 / 11 (PowerShell)
 ```powershell
-git clone [https://github.com/metathrone/agy-extension.git](https://github.com/metathrone/agy-extension.git)
+git clone https://github.com/metathrone/agy-extension.git
 cd agy-extension
 .\windows\install.ps1
 ```
