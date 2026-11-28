@@ -1,21 +1,25 @@
 # agy-extension
 
-`antigravity-cli` (`agy`) 的跨平台多账号角色管理与自动接力扩展套件（支持 macOS 与 Windows 10/11）。
+`antigravity-cli` (`agy`) 的跨平台效率增强套件（支持 macOS 与 Windows 10/11），集成了 **二进制自动适配与 YOLO 启动器（`agyud`）** 以及 **多账号角色管理与自动接力调度器（`agyp`）**。
 
 ## 目录结构
 
 ```text
 agy-extension/
+├── core/
+│   └── patch_agy.py                            # 跨平台二进制解析与修补引擎（macOS ARM64 & Windows x86_64/ARM64）
 ├── unix/
-│   ├── agyp                 # macOS 多账号 Keychain 快照、PTY 限额自动接力与保活
-│   └── install.sh           # macOS 一键安装脚本
+│   ├── agyud                                   # macOS 启动包装器（mtime 自动适配 + YOLO 参数透传）
+│   ├── agyp                                    # macOS 多账号 Keychain 快照、PTY 限额自动接力与保活
+│   └── install.sh                              # macOS 一键安装脚本（软链接 agyud / agyp 至 ~/.local/bin）
 ├── windows/
-│   ├── agyp.ps1 / agyp.cmd  # Windows 多账号快照切换与自动故障转移
-│   └── install.ps1          # Windows 一键安装脚本（生成 .cmd 并写入 PowerShell Profile）
+│   ├── agyud.ps1 / agyud.cmd                   # Windows 启动包装器（UTF-8 编码 + mtime 自动适配 + YOLO 透传）
+│   ├── agyp.ps1 / agyp.cmd                     # Windows 多账号快照切换、自动故障转移与保活
+│   └── install.ps1                             # Windows 一键安装脚本（生成 .cmd、写入 Profile 并注册定时保活任务）
 ├── launchd/
 │   └── com.local.agyp-keepalive.plist.example  # macOS 每 3 天定时刷新凭证模板
 └── templates/
-    └── AGENTS.md            # 双角色（Planner / Executor）计划接力规范模板
+    └── AGENTS.md                               # 双角色（Planner / Executor）计划接力规范模板
 ```
 
 ---
@@ -24,22 +28,61 @@ agy-extension/
 
 ### macOS
 ```bash
-git clone https://github.com/metathrone/agy-extension.git
+git clone [https://github.com/metathrone/agy-extension.git](https://github.com/metathrone/agy-extension.git)
 cd agy-extension
 ./unix/install.sh
 ```
-确保 `~/.local/bin` 已在 `~/.zshrc` 的 `PATH` 中（`install.sh` 会自动追加）：
+脚本会将 `agyud` 与 `agyp` 软链接至 `~/.local/bin`，并自动确保 `~/.local/bin` 已写入 `~/.zshrc` 的 `PATH` 中：
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
 ### Windows 10 / 11 (PowerShell)
 ```powershell
-git clone https://github.com/metathrone/agy-extension.git
+git clone [https://github.com/metathrone/agy-extension.git](https://github.com/metathrone/agy-extension.git)
 cd agy-extension
 .\windows\install.ps1
 ```
-安装脚本会自动在 `%USERPROFILE%\.local\bin` 生成 `agyp.cmd` 并将对应函数写入 PowerShell Profile。
+安装脚本会自动在 `%USERPROFILE%\.local\bin` 生成 `agyud.cmd` 与 `agyp.cmd`，将 `agyud` / `agyp` 函数写入 PowerShell Profile（避免 Windows Terminal 中按 `Ctrl+C` 触发批处理终止确认提示），并注册后台定时保活任务。
+
+> 两端均通过软链接或 Profile 函数挂载仓库目录，后续执行 `git pull` 更新代码后无需重新运行安装脚本即可直接生效。
+
+---
+
+## `agyud` 使用方式（自动适配 + YOLO 模式）
+
+每次运行 `agyud` 时，脚本会通过 `~/.gemini/antigravity-cli/.last_patched_mtime` 进行秒级时间戳比对：未更新时零延迟直接启动；检测到官方客户端更新后自动调用 `core/patch_agy.py` 完成二进制修补，随后携带 `--dangerously-skip-permissions` 无损透传所有参数启动 `agy`。
+
+### 1. 日常启动与参数透传
+```bash
+# 以全自动权限模式进入交互界面（首次运行或更新后自动完成适配）
+agyud
+
+# 透传单次任务指令
+agyud "分析当前目录的代码结构"
+
+# 透传原生 CLI 参数（如指定模型或查看帮助）
+agyud --help
+```
+
+### 2. 跨平台底层适配特性
+- **macOS (Apple Silicon / ARM64)**：解析 Mach-O `__TEXT,__text` 段，自动穿透 Homebrew Cask 包装脚本、对 Universal Binary 执行 `lipo -thin arm64` 拆包、执行 `xattr -cr` 清除 `com.apple.quarantine` 隔离属性并完成本地 Ad-hoc `codesign` 重签名。
+- **Windows 10/11 (x86_64 & ARM64)**：解析 PE32+ `.text` 段，自动穿透 Scoop `.shim` 与 `.cmd`/`.bat`/`.ps1` 包装脚本、清理 PE Authenticode 签名表/校验和以及 NTFS `Zone.Identifier` 隔离标记。
+
+### 3. 手动维护与回退还原
+```bash
+# 手动执行二进制适配
+python3 core/patch_agy.py
+
+# 从自动生成的 .bak / .universal.bak 备份还原原始二进制文件
+python3 core/patch_agy.py --restore
+```
+
+### 4. 与 `agyp` 联动
+在 macOS 中可将环境变量 `AGY_BIN` 设为 `agyud`（写入 `~/.zshrc`），使 `agyp` 在多账号轮询切号与断点接力时默认以自动适配后的 YOLO 模式启动：
+```bash
+export AGY_BIN=agyud
+```
 
 ---
 
@@ -95,12 +138,37 @@ launchctl load ~/Library/LaunchAgents/com.local.agyp-keepalive.plist
 
 Windows 版将 `%USERPROFILE%\.gemini\` 中的凭证文件打包为 Base64 快照保存在 `%USERPROFILE%\.gemini\agyp-pool\`：
 
+#### 1. 日常核心命令
 | 命令 | 说明 |
 | :--- | :--- |
 | `agyp save <name>` | 将当前已登录账号凭证打包保存为 `<name>.b64` |
 | `agyp use <name>` | 手动切换当前激活账号为指定快照 |
 | `agyp list` | 查看当前激活账号与号池内所有可用快照 |
 | `agyp run [args...]` | 按顺序使用号池账号执行，若当前账号非零退出则自动切换下一个账号重试 |
+| `agyp keepalive` | 轮询唤醒并刷新号池内所有已保存快照的 OAuth 凭证，结束后自动切回原激活账号 |
+
+#### 2. 配置 Windows 定时保活（任务计划程序）
+`.\windows\install.ps1` 会在末尾自动注册名为 `agyp-keepalive` 的 Windows 计划任务（无需管理员权限）。如需手动注册或调整周期，可在 PowerShell 中执行：
+```powershell
+$ScriptPath = "$HOME\.local\bin\agyp.cmd"
+$Action     = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$ScriptPath`" keepalive >> `"$HOME\.gemini\agyp-keepalive.log`" 2>&1"
+$Trigger    = New-ScheduledTaskTrigger -Daily -DaysInterval 3 -At "10:00AM"
+$Settings   = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+
+Register-ScheduledTask -TaskName "agyp-keepalive" -Action $Action -Trigger $Trigger -Settings $Settings -Force
+```
+
+常用运维命令（日常日志输出至 `%USERPROFILE%\.gemini\agyp-keepalive.log`）：
+```powershell
+# 查看定时任务状态与下次运行时间
+Get-ScheduledTask -TaskName "agyp-keepalive" | Get-ScheduledTaskInfo
+
+# 立即手动触发一次保活测试
+Start-ScheduledTask -TaskName "agyp-keepalive"
+
+# 卸载定时保活任务
+Unregister-ScheduledTask -TaskName "agyp-keepalive" -Confirm:$false
+```
 
 ---
 
