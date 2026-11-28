@@ -134,27 +134,40 @@ launchctl load ~/Library/LaunchAgents/com.local.agyp-keepalive.plist
 
 ---
 
-### 二、Windows 版（`windows/agyp.ps1`）
+### 二、Windows 版（`windows/agyp.py` + `windows/agyp.ps1`）
 
-Windows 版将 `%USERPROFILE%\.gemini\` 中的凭证文件打包为 Base64 快照保存在 `%USERPROFILE%\.gemini\agyp-pool\`：
+Windows 版通过 `windows/agyp.ps1` 调用 `windows/agyp.py`（由 `windows/install.ps1` 部署至 `%USERPROFILE%\gemini\tools\agyp.py`），直接基于 Win32 **凭据管理器（Credential Manager）+ DPAPI 加密**与 **ConPTY 伪终端**实现与 macOS 版完全对等的多账号管理与限额自动接力能力。
 
-#### 1. 日常核心命令
+#### 1. 保存多账号快照
+先用 `agy` 登录第一个账号，执行 `agyp save` 将当前 Windows 凭据管理器中的登录条目（默认 `gemini:antigravity`）经 **Windows DPAPI (`crypt32`)** 加密后保存至 `%USERPROFILE%\.gemini\profiles\<角色名>.json`：
+```powershell
+agyp save planner   # 规划专用账号
+# 退出并登录下一个账号后：
+agyp save exec1     # 执行号池 #1
+agyp save exec2     # 执行号池 #2
+```
+
+#### 2. 日常核心命令
 | 命令 | 说明 |
 | :--- | :--- |
-| `agyp save <name>` | 将当前已登录账号凭证打包保存为 `<name>.b64` |
-| `agyp use <name>` | 手动切换当前激活账号为指定快照 |
-| `agyp list` | 查看当前激活账号与号池内所有可用快照 |
-| `agyp run [args...]` | （旧版 PowerShell 兼容说明）按顺序使用号池账号执行，若当前账号非零退出则自动切换下一个账号重试 |
-| `agyp keepalive` | 轮询唤醒并刷新号池内所有已保存快照的 OAuth 凭证，结束后自动切回原激活账号 |
+| `agyp status` | 查看当前激活角色、凭据目标条目、已识别的 `exec*` 号池及各 `.json` 快照更新时间 |
+| `agyp plan [args...]` | 切换至 `planner` 账号前台启动，退出时自动将刷新后的凭据回写到 DPAPI 快照 |
+| `agyp exec [args...]` | 切到号池中下一个 `exec*` 账号启动；通过 **ConPTY + Job Object** 实时监听输出，命中配额受限 / `HTTP 429` 时自动优雅终止当前会话、切至下一个执行账号并注入 `%USERPROFILE%\gemini\plans` 续跑指令 |
+| `agyp exec1 [args...]` | 指定 `exec1` 启动，同样具备 ConPTY 限额自动切号接力能力 |
+| `agyp relay` | 手动切到下一个 `exec*` 账号，并立即注入计划文件断点续跑指令 |
+| `agyp keepalive` | 轮询唤醒并刷新号池内所有已保存 `.json` 快照的 OAuth 凭据，结束后自动切回原激活账号 |
 
-> **最新 Windows 版（`windows/agyp.py`）与 macOS 版已实现能力完全对等**：
-> `windows/agyp.ps1` 现已改为调用 1,116 行的 `windows/agyp.py`（由 `windows/install.ps1` 部署至 `%USERPROFILE%\gemini\tools\agyp.py`），完整支持与 macOS 一致的双角色与自动接力命令：
-> - **完整命令集**：`agyp save <planner|exec1|exec2...>`、`agyp status`、`agyp plan [args...]`、`agyp exec [args...]`、`agyp exec1 [args...]`、`agyp relay`、`agyp keepalive`；
-> - **凭据存储与安全加密**：通过 Win32 `advapi32` 直接读写 **Windows 凭据管理器（Credential Manager，默认目标 `gemini:antigravity`）**，并使用 **Windows DPAPI (`crypt32`)** 加密保存为 `%USERPROFILE%\.gemini\profiles\<角色名>.json`，会话结束后自动回写刷新后的最新凭证；
-> - **ConPTY 实时限额拦截与自动接力**：基于 Windows 原生 **ConPTY (`CreatePseudoConsole`) + Job Object** 实时透传终端并监控输出，命中 `HTTP 429` / `Individual quota reached` / `RESOURCE_EXHAUSTED` 时自动优雅终止当前会话、切换下一个 `exec*` 账号并注入 `%USERPROFILE%\gemini\plans` 断点续跑指令；
-> - **Windows 专属/通用环境变量**：支持 `AGY_BIN`、`AGY_PLAN_MODEL`、`AGY_EXEC_MODEL`、`AGYP_RESET_AFTER_SEC`，以及 Windows 专属 `AGYP_CRED_TARGET`（默认 `gemini:antigravity`）与 `AGYP_PWSH`。
+#### 3. Windows 常用环境变量
+| 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `AGY_BIN` | `agyud` | 底层调用的 CLI 可执行文件或脚本名称 |
+| `AGYP_CRED_TARGET` | `gemini:antigravity` | Windows 凭据管理器中的目标条目名 |
+| `AGY_PLAN_MODEL` | *(空)* | `agyp plan` 默认附加的 `--model` 参数 |
+| `AGY_EXEC_MODEL` | *(空)* | `agyp exec` / `keepalive` 默认附加的 `--model` 参数 |
+| `AGYP_RESET_AFTER_SEC` | `1800` | 单账号稳定运行超过该秒数后重置连续切号计数 |
+| `AGYP_PWSH` | 自动探测 `pwsh.exe` | 指定 PowerShell 可执行文件路径 |
 
-#### 2. 配置 Windows 定时保活（任务计划程序）
+#### 4. 配置 Windows 定时保活（任务计划程序）
 `.\windows\install.ps1` 会在末尾自动注册名为 `agyp-keepalive` 的 Windows 计划任务（无需管理员权限）。如需手动注册或调整周期，可在 PowerShell 中执行：
 ```powershell
 $ScriptPath = "$HOME\.local\bin\agyp.cmd"
@@ -196,5 +209,5 @@ Unregister-ScheduledTask -TaskName "agyp-keepalive" -Confirm:$false
 ---
 
 ## 安全提醒
-- 本地账号快照（`~/.gemini/profiles/*.b64` 或 `%USERPROFILE%\.gemini\agyp-pool\*.b64`）包含敏感登录凭证，**切勿提交到任何 Git 仓库**。
-- 避免同时在多个终端并发运行 `agyp` 切号（macOS 版内置 `flock` 并发锁告警）。
+- 本地账号快照（macOS：`~/.gemini/profiles/*.b64`；Windows：`%USERPROFILE%\.gemini\profiles\*.json`）包含敏感登录凭证，**切勿提交到任何 Git 仓库**。
+- 避免同时在多个终端并发运行 `agyp` 切号（两端均内置并发文件锁告警：macOS `fcntl.flock` / Windows `msvcrt.locking`）。
