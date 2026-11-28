@@ -1,6 +1,8 @@
 .DS_Store
+Thumbs.db
 __pycache__/
-*.pyc
+*.py[cod]
+*.bak
 *.b64
-.current_role
-.agyp.lock
+.last_patched_mtime
+plans/

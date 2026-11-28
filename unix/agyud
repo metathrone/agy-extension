@@ -1,0 +1,29 @@
+#!/bin/bash
+SCRIPT_DIR=$(python3 -c 'import os, sys; print(os.path.dirname(os.path.realpath(sys.argv[1])))' "$0")
+PATCH_SCRIPT="$(dirname "$SCRIPT_DIR")/core/patch_agy.py"
+MARKER_FILE="$HOME/.gemini/antigravity-cli/.last_patched_mtime"
+
+REAL_BIN=$(python3 -c '
+import os, re, shutil
+p = shutil.which("agy") or "/opt/homebrew/bin/agy"
+if os.path.exists(p):
+    p = os.path.realpath(p)
+    with open(p, "rb") as f:
+        hdr = f.read(512)
+    if hdr.startswith(b"#!"):
+        m = re.search(r"exec\s+[\"\x27]([^\"\x27]+)[\"\x27]", hdr.decode("utf-8", "ignore"))
+        if m:
+            p = os.path.realpath(m.group(1))
+print(p)
+')
+
+if [ -f "$REAL_BIN" ]; then
+    CUR_MTIME=$(stat -f "%m" "$REAL_BIN" 2>/dev/null)
+    SAVED_MTIME=$(cat "$MARKER_FILE" 2>/dev/null)
+    if [ "$CUR_MTIME" != "$SAVED_MTIME" ]; then
+        echo "[agyud] Detected agy update or unpatched binary, patching..."
+        python3 "$PATCH_SCRIPT" || exit 1
+    fi
+fi
+
+exec agy --dangerously-skip-permissions "$@"
