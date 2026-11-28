@@ -196,15 +196,15 @@ Unregister-ScheduledTask -TaskName "agyp-keepalive" -Confirm:$false
 
 两端核心能力**已完全对等**，仅底层系统 API 与快照格式随平台适配：
 
-| 能力项 | macOS 版 (`unix/agyp`) | Windows 版 (`windows/agyp.py` + `agyp.ps1`) |
+| 能力项 | macOS (`unix/agyp`) | Windows (`windows/agyp.py`) |
 | :--- | :--- | :--- |
-| **命令集与双角色模型** | `save` / `status` / `plan` / `exec` / `execN` / `relay` / `keepalive`（`planner` + `exec*` 自然排序号池） | **完全一致**（`save` / `status` / `plan` / `exec` / `execN` / `relay` / `keepalive`） |
-| **凭据存储与回写** | macOS Keychain（`security` CLI），Base64 快照存 `~/.gemini/profiles/*.b64`（`0600`），退出自动回写 | Windows Credential Manager（`advapi32`），**DPAPI 加密**存 `%USERPROFILE%\.gemini\profiles\*.json`，退出自动回写 |
-| **限额检测与自动接力** | POSIX `pty` 实时流监听 `429`/配额耗尽，优雅终止并自动切号注入 `plans/` 续跑指令 | Windows **ConPTY + Job Object** 实时流监听，优雅终止并自动切号注入 `plans/` 续跑指令 |
-| **终端复位与中断保护** | 原始字节直通、Kitty/Warp 兼容、双击 `Ctrl+C` 兜底 + `TTY_RESET` | VT 模式透传、UTF-8 代码页保护、双击 `Ctrl+C` 兜底 + `TTY_RESET` |
-| **并发锁保护** | `fcntl.flock`（`~/.gemini/profiles/.agyp.lock`） | `msvcrt.locking`（`%USERPROFILE%\.gemini\profiles\.agyp.lock`） |
-| **环境变量支持** | `AGY_BIN`、`AGY_PLAN_MODEL`、`AGY_EXEC_MODEL`、`AGYP_RESET_AFTER_SEC` | 同左 + `AGYP_CRED_TARGET`（默认 `gemini:antigravity`）、`AGYP_PWSH` |
-| **定时保活机制** | `launchd`（`com.local.agyp-keepalive.plist`） | Windows 任务计划程序（`agyp-keepalive`，由 `install.ps1` 自动注册） |
+| **命令与角色** | `save` / `status` / `plan` / `exec` / `relay` / `keepalive`<br>`planner` + `exec*` 自然排序号池 | **完全一致** |
+| **凭据存储** | Keychain（`security`）<br>`profiles/*.b64`（`0600`），退出自动回写 | Credential Manager（`advapi32`）<br>**DPAPI** 加密 `profiles/*.json`，退出自动回写 |
+| **限额自动接力** | POSIX `pty` 实时监听 `429` / 配额耗尽<br>优雅退出、自动切号并注入续跑指令 | **ConPTY + Job Object** 实时监听<br>优雅退出、自动切号并注入续跑指令 |
+| **终端保护** | Kitty / Warp 原始字节透传<br>双击 `Ctrl+C` 兜底 + `TTY_RESET` | VT 模式透传 + UTF-8 代码页保护<br>双击 `Ctrl+C` 兜底 + `TTY_RESET` |
+| **并发锁** | `fcntl.flock` | `msvcrt.locking` |
+| **环境变量** | `AGY_BIN` / `AGY_PLAN_MODEL`<br>`AGY_EXEC_MODEL` / `AGYP_RESET_AFTER_SEC` | 同左 + `AGYP_CRED_TARGET` / `AGYP_PWSH` |
+| **定时保活** | `launchd`（`com.local.agyp-keepalive.plist`） | 任务计划程序（`agyp-keepalive`） |
 
 ---
 
