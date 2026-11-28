@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.local.agyp-keepalive</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__AGYP_BIN__</string>
+    <string>keepalive</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>__USER_HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <!-- 每 3 天（259200 秒）自动刷新一次所有已保存账号的 Keychain 凭证 -->
+  <key>StartInterval</key>
+  <integer>259200</integer>
+  <key>StandardOutPath</key>
+  <string>/tmp/agyp-keepalive.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/agyp-keepalive.log</string>
+</dict>
+</plist>

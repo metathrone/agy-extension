@@ -1,0 +1,6 @@
+.DS_Store
+__pycache__/
+*.pyc
+*.b64
+.current_role
+.agyp.lock
