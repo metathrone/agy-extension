@@ -144,8 +144,15 @@ Windows 版将 `%USERPROFILE%\.gemini\` 中的凭证文件打包为 Base64 快�
 | `agyp save <name>` | 将当前已登录账号凭证打包保存为 `<name>.b64` |
 | `agyp use <name>` | 手动切换当前激活账号为指定快照 |
 | `agyp list` | 查看当前激活账号与号池内所有可用快照 |
-| `agyp run [args...]` | 按顺序使用号池账号执行，若当前账号非零退出则自动切换下一个账号重试 |
+| `agyp run [args...]` | （旧版 PowerShell 兼容说明）按顺序使用号池账号执行，若当前账号非零退出则自动切换下一个账号重试 |
 | `agyp keepalive` | 轮询唤醒并刷新号池内所有已保存快照的 OAuth 凭证，结束后自动切回原激活账号 |
+
+> **最新 Windows 版（`windows/agyp.py`）与 macOS 版已实现能力完全对等**：
+> `windows/agyp.ps1` 现已改为调用 1,116 行的 `windows/agyp.py`（由 `windows/install.ps1` 部署至 `%USERPROFILE%\gemini\tools\agyp.py`），完整支持与 macOS 一致的双角色与自动接力命令：
+> - **完整命令集**：`agyp save <planner|exec1|exec2...>`、`agyp status`、`agyp plan [args...]`、`agyp exec [args...]`、`agyp exec1 [args...]`、`agyp relay`、`agyp keepalive`；
+> - **凭据存储与安全加密**：通过 Win32 `advapi32` 直接读写 **Windows 凭据管理器（Credential Manager，默认目标 `gemini:antigravity`）**，并使用 **Windows DPAPI (`crypt32`)** 加密保存为 `%USERPROFILE%\.gemini\profiles\<角色名>.json`，会话结束后自动回写刷新后的最新凭证；
+> - **ConPTY 实时限额拦截与自动接力**：基于 Windows 原生 **ConPTY (`CreatePseudoConsole`) + Job Object** 实时透传终端并监控输出，命中 `HTTP 429` / `Individual quota reached` / `RESOURCE_EXHAUSTED` 时自动优雅终止当前会话、切换下一个 `exec*` 账号并注入 `%USERPROFILE%\gemini\plans` 断点续跑指令；
+> - **Windows 专属/通用环境变量**：支持 `AGY_BIN`、`AGY_PLAN_MODEL`、`AGY_EXEC_MODEL`、`AGYP_RESET_AFTER_SEC`，以及 Windows 专属 `AGYP_CRED_TARGET`（默认 `gemini:antigravity`）与 `AGYP_PWSH`。
 
 #### 2. 配置 Windows 定时保活（任务计划程序）
 `.\windows\install.ps1` 会在末尾自动注册名为 `agyp-keepalive` 的 Windows 计划任务（无需管理员权限）。如需手动注册或调整周期，可在 PowerShell 中执行：
@@ -169,6 +176,22 @@ Start-ScheduledTask -TaskName "agyp-keepalive"
 # 卸载定时保活任务
 Unregister-ScheduledTask -TaskName "agyp-keepalive" -Confirm:$false
 ```
+
+---
+
+### 三、macOS 版与 Windows 版能力与底层实现对照
+
+两端核心能力**已完全对等**，仅底层系统 API 与快照格式随平台适配：
+
+| 能力项 | macOS 版 (`unix/agyp`) | Windows 版 (`windows/agyp.py` + `agyp.ps1`) |
+| :--- | :--- | :--- |
+| **命令集与双角色模型** | `save` / `status` / `plan` / `exec` / `execN` / `relay` / `keepalive`（`planner` + `exec*` 自然排序号池） | **完全一致**（`save` / `status` / `plan` / `exec` / `execN` / `relay` / `keepalive`） |
+| **凭据存储与回写** | macOS Keychain（`security` CLI），Base64 快照存 `~/.gemini/profiles/*.b64`（`0600`），退出自动回写 | Windows Credential Manager（`advapi32`），**DPAPI 加密**存 `%USERPROFILE%\.gemini\profiles\*.json`，退出自动回写 |
+| **限额检测与自动接力** | POSIX `pty` 实时流监听 `429`/配额耗尽，优雅终止并自动切号注入 `plans/` 续跑指令 | Windows **ConPTY + Job Object** 实时流监听，优雅终止并自动切号注入 `plans/` 续跑指令 |
+| **终端复位与中断保护** | 原始字节直通、Kitty/Warp 兼容、双击 `Ctrl+C` 兜底 + `TTY_RESET` | VT 模式透传、UTF-8 代码页保护、双击 `Ctrl+C` 兜底 + `TTY_RESET` |
+| **并发锁保护** | `fcntl.flock`（`~/.gemini/profiles/.agyp.lock`） | `msvcrt.locking`（`%USERPROFILE%\.gemini\profiles\.agyp.lock`） |
+| **环境变量支持** | `AGY_BIN`、`AGY_PLAN_MODEL`、`AGY_EXEC_MODEL`、`AGYP_RESET_AFTER_SEC` | 同左 + `AGYP_CRED_TARGET`（默认 `gemini:antigravity`）、`AGYP_PWSH` |
+| **定时保活机制** | `launchd`（`com.local.agyp-keepalive.plist`） | Windows 任务计划程序（`agyp-keepalive`，由 `install.ps1` 自动注册） |
 
 ---
 
