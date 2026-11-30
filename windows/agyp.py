@@ -555,9 +555,6 @@ def resolve_agy_target() -> Path:
     p = Path(configured)
     if p.is_file():
         return p.resolve()
-    found = shutil.which(configured)
-    if found:
-        return Path(found).resolve()
     exts = (".exe", ".ps1", ".cmd", ".bat") if not p.suffix else (p.suffix,)
     base_name = p.stem if p.suffix else configured
     for directory in search_dirs:
@@ -565,6 +562,14 @@ def resolve_agy_target() -> Path:
             cand = directory / f"{base_name}{ext}"
             if cand.is_file():
                 return cand.resolve()
+    found = shutil.which(configured)
+    if found:
+        found_path = Path(found).resolve()
+        if not p.suffix and found_path.suffix.lower() in (".cmd", ".bat"):
+            ps1_sibling = found_path.with_suffix(".ps1")
+            if ps1_sibling.is_file():
+                return ps1_sibling
+        return found_path
     if configured == "agyud":
         agy_fallback = shutil.which("agy") or shutil.which("agy.exe")
         if agy_fallback:
