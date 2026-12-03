@@ -2,6 +2,7 @@
 import base64
 import errno
 import fcntl
+import json
 import os
 import pty
 import re
@@ -13,7 +14,7 @@ import sys
 import termios
 import time
 import tty
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 REAL_HOME = Path.home()
@@ -597,6 +598,172 @@ def show_status() -> None:
         print(f"  {p.name:<16} {st.st_size:>6} B   {mtime}")
 
 
+def parse_usage_json(output: str):
+    for line in reversed(output.splitlines()):
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def format_reset_time(iso_str) -> str:
+    if not iso_str or str(iso_str).startswith("1970-01-01"):
+        return ""
+    try:
+        dt = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone().strftime("%m-%d %H:%M")
+    except ValueError:
+        return ""
+
+
+def extract_usage_buckets(payload: dict) -> dict:
+    buckets_by_id = {}
+    groups = ((payload.get("command") or {}).get("data") or {}).get("groups") or []
+    for grp in groups:
+        for b in grp.get("buckets") or []:
+            bid = b.get("id")
+            if bid:
+                buckets_by_id[bid] = b
+    return buckets_by_id
+
+
+def format_bucket_cell(bucket) -> str:
+    if not bucket:
+        return "-"
+    frac = bucket.get("remaining_fraction")
+    if frac is None:
+        return "-"
+    pct = max(0.0, min(100.0, float(frac) * 100.0))
+    reset = format_reset_time(bucket.get("reset_time"))
+    if reset and pct < 99.95:
+        return f"{pct:5.1f}% ({reset})"
+    return f"{pct:5.1f}%"
+
+
+def run_usage(args: list) -> None:
+    as_json = False
+    filter_roles = []
+    for a in args:
+        if a in ("--json", "-j"):
+            as_json = True
+        elif not a.startswith("-"):
+            filter_roles.append(a)
+
+    all_profiles = sorted(PROFILE_DIR.glob("*.b64"), key=lambda p: natural_key(p.stem))
+    if not all_profiles:
+        print("[usage] 暂无 .b64 快照文件")
+        return
+
+    if filter_roles:
+        wanted = set(filter_roles)
+        profiles = [p for p in all_profiles if p.stem in wanted]
+        missing = [r for r in filter_roles if r not in {p.stem for p in profiles}]
+        if missing:
+            print(f"[usage] 警告: 未找到角色快照: {', '.join(missing)}", file=sys.stderr)
+        if not profiles:
+            return
+    else:
+        profiles = all_profiles
+
+    agy_bin = resolve_agy_bin()
+    prev_role = read_state() or ""
+    results = []
+
+    try:
+        for idx, f in enumerate(profiles, 1):
+            role = f.stem
+            if not as_json:
+                print(f"[usage] ({idx}/{len(profiles)}) 正在查询 {role} ...", file=sys.stderr, flush=True)
+            apply_token(role)
+            entry = {"role": role, "active": role == prev_role, "ok": False}
+            try:
+                proc = subprocess.run(
+                    [agy_bin, "usage", "--json"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=45,
+                )
+                payload = parse_usage_json(proc.stdout or "")
+                if payload and payload.get("status") == "SUCCESS":
+                    entry["ok"] = True
+                    entry["buckets"] = extract_usage_buckets(payload)
+                    entry["raw"] = (payload.get("command") or {}).get("data")
+                else:
+                    err_text = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+                    last_line = err_text.splitlines()[-1] if err_text else f"exit code {proc.returncode}"
+                    entry["error"] = last_line[:120]
+            except subprocess.TimeoutExpired:
+                entry["error"] = "查询超时 (>45s)"
+            except Exception as exc:
+                entry["error"] = str(exc)[:120]
+            finally:
+                sync_back_token(role)
+            results.append(entry)
+    finally:
+        if prev_role and (PROFILE_DIR / f"{prev_role}.b64").is_file():
+            apply_token(prev_role)
+
+    if as_json:
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+        return
+
+    header = (
+        f"{'角色':<14} {'Gemini 5h':<20} {'Gemini Weekly':<20} "
+        f"{'Claude/GPT 5h':<20} {'Claude/GPT Weekly':<20}"
+    )
+    print()
+    print(header)
+    print("-" * len(header))
+
+    bucket_keys = ("gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly")
+    sums = {k: 0.0 for k in bucket_keys}
+    counts = {k: 0 for k in bucket_keys}
+    ok_count = 0
+
+    for item in results:
+        mark = "* " if item["active"] else "  "
+        role_label = f"{mark}{item['role']}"
+        if not item["ok"]:
+            print(f"{role_label:<14} [失败] {item.get('error', '未知错误')}")
+            continue
+        ok_count += 1
+        bmap = item["buckets"]
+        cells = []
+        for k in bucket_keys:
+            b = bmap.get(k)
+            cells.append(format_bucket_cell(b))
+            if b and b.get("remaining_fraction") is not None:
+                sums[k] += max(0.0, min(100.0, float(b["remaining_fraction"]) * 100.0))
+                counts[k] += 1
+        print(f"{role_label:<14} {cells[0]:<20} {cells[1]:<20} {cells[2]:<20} {cells[3]:<20}")
+
+    print("-" * len(header))
+    avg_parts = []
+    label_map = {
+        "gemini-5h": "Gemini 5h",
+        "gemini-weekly": "Gemini Weekly",
+        "3p-5h": "Claude/GPT 5h",
+        "3p-weekly": "Claude/GPT Weekly",
+    }
+    for k in bucket_keys:
+        if counts[k] > 0:
+            avg_parts.append(f"{label_map[k]} 均余 {sums[k] / counts[k]:.1f}%")
+    summary = f"汇总: 共 {len(results)} 个账号 (成功 {ok_count}, 失败 {len(results) - ok_count})"
+    if avg_parts:
+        summary += " | " + " | ".join(avg_parts)
+    print(summary)
+
+
 def show_usage() -> None:
     print(
         "用法:\n"
@@ -606,6 +773,7 @@ def show_usage() -> None:
         "  agyp exec1 [args...]      # 指定 exec 账号空白启动，触发限额自动切号接力\n"
         "  agyp relay                # 切到下一个 exec 账号并立即注入 plans 续跑指令\n"
         "  agyp keepalive            # 轮询刷新所有快照凭证\n"
+        "  agyp usage [角色|--json]  # 统计账号池下每个账号的配额剩余用量 (别名: quota)\n"
         "  agyp status               # 查看当前角色与号池状态"
     )
 
@@ -645,6 +813,8 @@ def main() -> None:
             run_with_auto_relay(mode, rest)
         elif mode == "keepalive":
             run_keepalive()
+        elif mode in ("usage", "quota"):
+            run_usage(rest)
         else:
             show_usage()
             sys.exit(1)
