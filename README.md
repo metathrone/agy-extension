@@ -108,6 +108,7 @@ agyp save exec2     # 执行号池 #2
 | `agyp exec1 [args...]` | 指定 `exec1` 启动，同样具备限额自动切号接力能力 |
 | `agyp relay` | 手动切到下一个 `exec*` 账号，并立即注入计划文件断点续跑指令 |
 | `agyp keepalive` | 轮询刷新所有已保存快照的凭证（并在结束后切回原激活角色） |
+| `agyp usage [角色\|--json]` | 统计账号池下每个账号的 5h / Weekly 剩余配额与刷新时间并汇总均值（别名 `agyp quota`；支持指定单个或多个角色，或加 `--json` 输出结构化结果，结束后自动切回原激活角色） |
 
 #### 3. 配合双角色计划文件断点接力
 将 `templates/AGENTS.md` 复制到你的工作区根目录后：
@@ -198,7 +199,7 @@ Unregister-ScheduledTask -TaskName "agyp-keepalive" -Confirm:$false
 
 | 能力项 | macOS (`unix/agyp`) | Windows (`windows/agyp.py`) |
 | :--- | :--- | :--- |
-| **命令与角色** | `save` / `status` / `plan` / `exec` / `relay` / `keepalive`<br>`planner` + `exec*` 自然排序号池 | **完全一致** |
+| **命令与角色** | `save` / `status` / `plan` / `exec` / `relay` / `keepalive` / `usage` (`quota`)<br>`planner` + `exec*` 自然排序号池 | **完全一致** |
 | **凭据存储** | Keychain（`security`）<br>`profiles/*.b64`（`0600`），退出自动回写 | Credential Manager（`advapi32`）<br>**DPAPI** 加密 `profiles/*.json`，退出自动回写 |
 | **限额自动接力** | POSIX `pty` 实时监听 `429` / 配额耗尽<br>优雅退出、自动切号并注入续跑指令 | **ConPTY + Job Object** 实时监听<br>优雅退出、自动切号并注入续跑指令 |
 | **终端保护** | Kitty / Warp 原始字节透传<br>双击 `Ctrl+C` 兜底 + `TTY_RESET` | VT 模式透传 + UTF-8 代码页保护<br>双击 `Ctrl+C` 兜底 + `TTY_RESET` |
