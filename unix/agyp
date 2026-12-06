@@ -9,6 +9,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import termios
@@ -126,6 +127,52 @@ def has_resume_flag(args: list[str]) -> bool:
         if arg in ("-c", "--continue", "-r", "--resume") or arg.startswith("--resume="):
             return True
     return False
+
+
+def ensure_local_proxy_env() -> None:
+    """Auto-detect local Clash/Sparkle/mihomo proxy if shell lacks proxy env vars."""
+    if os.environ.get("AGY_DISABLE_AUTO_PROXY") == "1":
+        return
+    if any(os.environ.get(k) for k in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")):
+        no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+        if "socks" in no_proxy or "://" in no_proxy:
+            os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
+            os.environ["NO_PROXY"] = "localhost,127.0.0.1,::1"
+        return
+
+    explicit = os.environ.get("AGY_PROXY_URL", "").strip()
+    if explicit:
+        os.environ["http_proxy"] = explicit
+        os.environ["https_proxy"] = explicit
+        os.environ["HTTP_PROXY"] = explicit
+        os.environ["HTTPS_PROXY"] = explicit
+        os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
+        os.environ["NO_PROXY"] = "localhost,127.0.0.1,::1"
+        return
+
+    for port, scheme in ((7890, "http"), (7897, "http"), (6152, "http"), (7891, "socks5"), (1080, "socks5"), (10808, "socks5")):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(0.05)
+        try:
+            if sock.connect_ex(("127.0.0.1", port)) == 0:
+                http_url = f"{scheme}://127.0.0.1:{port}"
+                socks_url = f"socks5://127.0.0.1:{port}"
+                os.environ["http_proxy"] = http_url
+                os.environ["https_proxy"] = http_url
+                os.environ["HTTP_PROXY"] = http_url
+                os.environ["HTTPS_PROXY"] = http_url
+                os.environ["all_proxy"] = socks_url
+                os.environ["ALL_PROXY"] = socks_url
+                os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
+                os.environ["NO_PROXY"] = "localhost,127.0.0.1,::1"
+                return
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 def ensure_agy_patched(agy_bin: str) -> bool:
@@ -331,7 +378,11 @@ def waitpid_bounded(pid: int, timeout_sec: float) -> bool:
         time.sleep(0.05)
 
 
-def run_pty_session(cmd: list[str], skip_child_patch: bool = False) -> tuple[bool, float]:
+def run_pty_session(
+    cmd: list[str],
+    skip_child_patch: bool = False,
+    enable_quota_watch: bool = True,
+) -> tuple[bool, float]:
     stdin_fd = sys.stdin.fileno()
     stdout_fd = sys.stdout.fileno()
     is_tty = os.isatty(stdin_fd) and os.isatty(stdout_fd)
@@ -345,6 +396,7 @@ def run_pty_session(cmd: list[str], skip_child_patch: bool = False) -> tuple[boo
         startup_grace = 8.0 if has_resume_flag(cmd[1:]) else 3.0
 
     child_env = os.environ.copy()
+    child_env["AGYUD_FROM_AGYP"] = "1"
     if skip_child_patch:
         child_env["AGYUD_SKIP_PATCH"] = "1"
 
@@ -410,11 +462,14 @@ def run_pty_session(cmd: list[str], skip_child_patch: bool = False) -> tuple[boo
     last_wait_poll = 0.0
     last_ctrl_c = 0.0
     abort_deadline = None
+    tui_exit_deadline = None
     tail_buf = bytearray()
+    exit_tail_buf = bytearray()
     tail_dirty = False
     esc_buf = b""
     quota_hit = False
     user_abort = False
+    tui_exited = False
     reaped = False
     watch_stdin = is_tty
     tty_restored = False
@@ -483,8 +538,20 @@ def run_pty_session(cmd: list[str], skip_child_patch: bool = False) -> tuple[boo
                 if not data:
                     break
                 write_all(stdout_fd, data)
+                # 检测 TUI 已退出 AltScreen / Kitty 模式但 Go 后台停止卡死的情况（/exit 或 Ctrl+C 后常见 5-30s 卡顿）
+                if (now - start_time) >= 0.5:
+                    exit_tail_buf.extend(data)
+                    if len(exit_tail_buf) > 512:
+                        del exit_tail_buf[:-512]
+                    if b"\x1b[>4m\x1b[<1u" in exit_tail_buf and (
+                        b"\x1b[0 q" in exit_tail_buf
+                        or b"Resume with -c" in exit_tail_buf
+                        or b"Caught panic:" in exit_tail_buf
+                    ):
+                        if tui_exit_deadline is None:
+                            tui_exit_deadline = now + 1.2
                 # 启动前 N 秒不写入限额缓冲，避免恢复历史上下文 (-c/--resume) 中的旧报错误触发切号
-                if (now - start_time) >= startup_grace:
+                if enable_quota_watch and (now - start_time) >= startup_grace:
                     tail_buf.extend(data)
                     if len(tail_buf) > 8192:
                         del tail_buf[:-8192]
@@ -537,7 +604,7 @@ def run_pty_session(cmd: list[str], skip_child_patch: bool = False) -> tuple[boo
                     quota_hit = True
                     break
 
-            if not rlist or abort_deadline is not None or (now - last_wait_poll) >= 0.15:
+            if not rlist or abort_deadline is not None or tui_exit_deadline is not None or (now - last_wait_poll) >= 0.15:
                 last_wait_poll = now
                 try:
                     wpid, _ = os.waitpid(pid, os.WNOHANG)
@@ -550,13 +617,16 @@ def run_pty_session(cmd: list[str], skip_child_patch: bool = False) -> tuple[boo
                 if abort_deadline is not None and now >= abort_deadline:
                     user_abort = True
                     break
+                if tui_exit_deadline is not None and now >= tui_exit_deadline:
+                    tui_exited = True
+                    break
     finally:
         # 无论子进程是否卡在内核退出态，必须第一时间关闭 master_fd 并恢复终端原始模式与 Kitty 键盘状态！
-        restore_terminal(emit_reset=(quota_hit or user_abort))
+        restore_terminal(emit_reset=(quota_hit or user_abort or tui_exited))
 
-        if (quota_hit or user_abort) and not reaped:
+        if (quota_hit or user_abort or tui_exited) and not reaped:
             safe_kill_tree(pid, signal.SIGTERM)
-            wait_sec = 2.0 if quota_hit else 1.0
+            wait_sec = 2.0 if quota_hit else (0.6 if tui_exited else 1.0)
             reaped = waitpid_bounded(pid, wait_sec)
             if not reaped:
                 safe_kill_tree(pid, signal.SIGKILL)
@@ -642,6 +712,7 @@ def run_planner(args: list[str]) -> None:
     cmd.extend(args)
 
     child_env = os.environ.copy()
+    child_env["AGYUD_FROM_AGYP"] = "1"
     if skip_child_patch:
         child_env["AGYUD_SKIP_PATCH"] = "1"
 
@@ -686,6 +757,7 @@ def run_keepalive() -> None:
         return
 
     child_env = os.environ.copy()
+    child_env["AGYUD_FROM_AGYP"] = "1"
     if skip_child_patch:
         child_env["AGYUD_SKIP_PATCH"] = "1"
 
@@ -800,6 +872,7 @@ def run_usage(args: list) -> None:
     prev_role = read_state() or ""
     results = []
     child_env = os.environ.copy()
+    child_env["AGYUD_FROM_AGYP"] = "1"
     if skip_child_patch:
         child_env["AGYUD_SKIP_PATCH"] = "1"
 
@@ -906,10 +979,19 @@ def show_usage() -> None:
 
 
 def main() -> None:
-    ensure_profile_dir()
+    ensure_local_proxy_env()
     args = sys.argv[1:]
     mode = args[0] if args else "status"
     rest = args[1:]
+
+    if mode == "--pty-exec":
+        if not rest:
+            print("用法: agyp --pty-exec <command> [args...]", file=sys.stderr)
+            sys.exit(1)
+        run_pty_session(rest, skip_child_patch=True, enable_quota_watch=False)
+        return
+
+    ensure_profile_dir()
 
     if mode == "save":
         if not rest:

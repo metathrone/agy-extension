@@ -9,8 +9,8 @@ agy-extension/
 ├── core/
 │   └── patch_agy.py                            # 跨平台二进制解析与修补引擎（macOS ARM64 & Windows x86_64/ARM64）
 ├── unix/
-│   ├── agyud                                   # macOS 启动包装器（mtime 自动适配 + YOLO 参数透传）
-│   ├── agyp                                    # macOS 多账号 Keychain 快照、PTY 限额自动接力与保活
+│   ├── agyud                                   # macOS 启动包装器（mtime 自动适配 + 自动代理探测 + PTY 退出保护 + YOLO 透传）
+│   ├── agyp                                    # macOS 多账号 Keychain 快照、PTY 限额自动接力、保活与 `--pty-exec` 守护
 │   └── install.sh                              # macOS 一键安装脚本（软链接 agyud / agyp 至 ~/.local/bin）
 ├── windows/
 │   ├── agyud.ps1 / agyud.cmd                   # Windows 启动包装器（UTF-8 编码 + mtime 自动适配 + YOLO 透传）
@@ -51,7 +51,15 @@ cd agy-extension
 
 ## `agyud` 使用方式（自动适配 + YOLO 模式）
 
-每次运行 `agyud` 时，脚本会通过 `~/.gemini/antigravity-cli/.last_patched_mtime` 进行秒级时间戳比对：未更新时零延迟直接启动；检测到官方客户端更新后自动调用 `core/patch_agy.py` 完成二进制修补，随后携带 `--dangerously-skip-permissions` 无损透传所有参数启动 `agy`。
+每次运行 `agyud` 时，脚本会通过 `~/.gemini/antigravity-cli/.last_patched_mtime` 进行秒级时间戳比对：未更新时零延迟直接启动；检测到官方客户端更新后自动调用 `core/patch_agy.py --ensure --soft` 完成并发加锁下的原子重签修补，随后携带 `--dangerously-skip-permissions` 透传所有参数启动 `agy`。
+
+### 新增防掉线与新窗口加固能力（macOS）
+- **新开终端自动探测本地代理**：在交互或非交互启动前，若当前环境尚未设置 `http_proxy` / `https_proxy` / `all_proxy`，会在 `50ms` 内自动探测本机活跃代理端口（依次检查 `127.0.0.1` 的 `7890` / `7897` / `6152` HTTP 混合端口及 `7891` / `1080` / `10808` SOCKS5 端口），自动注入代理并规范 `NO_PROXY=localhost,127.0.0.1,::1`（修复旧配置中 `NO_PROXY=socks5://...` 的写法异常），解决新开终端未手动执行 `proxy` 时 `/model` 模型列表为空与请求超时的问题（可通过 `AGY_PROXY_URL` 指定端口或 `AGY_DISABLE_AUTO_PROXY=1` 关闭）。
+- **交互退出防卡死与终端即时还原**：直接运行交互式 `agyud` 时会自动委托给无锁、不切换 Keychain 账号快照的 `agyp --pty-exec` 守护运行，在 `agy` 执行 `/exit` 退出或双击/三击 `Ctrl+C`（支持 `\x03`、Kitty CSI-u `\x1b[99;5u` 与 `modifyOtherKeys`）时：
+  - 识别 TUI 退出序列（`\x1b[>4m\x1b[<1u`）并在 `1.2s–1.5s` 优雅收尾窗口后强制终止卡死的后台 Language Server 线程，避免原生 `agy` 退出挂起 30s+；
+  - 优先关闭 PTY 并以 `termios.TCSANOW` + `TTY_RESET`（含 `\x1b[<u`）即时还原终端，防止 `tcsetattr(TCSADRAIN)` 阻塞或子进程 `?Es` 挂起导致键盘无响应 / `Ctrl+C` 失灵。
+- **Pre-PTY 升级重签与 `-c` 误切号防护**：`agyp` 统一在进入原始 PTY 之前先通过 `agyud --patch-only` 完成并发加锁检查与原子 `os.replace` 重签（避免升级耗时挤占启动期，也不再出现补丁期间无法 `Ctrl+C` 的问题）；同时对 `-c` / `--continue` / `--resume` 历史会话重绘自动启用 `8.0s` 限额静默保护窗。
+- **上游改版优雅降级 (`--soft`)**：`core/patch_agy.py --ensure --soft` 使用文件锁与原子替换重签；即使未来 `agy` 上游二进制改版导致特征匹配失败，也会打印 `[WARN]` 并继续启动原客户端而非阻断运行。
 
 ### 1. 日常启动与参数透传
 ```bash
@@ -71,8 +79,9 @@ agyud --help
 
 ### 3. 手动维护与回退还原
 ```bash
-# 手动执行二进制适配
+# 手动执行二进制适配 / 并发检查 / 降级保护模式
 python3 core/patch_agy.py
+python3 core/patch_agy.py --ensure --soft
 
 # 从自动生成的 .bak / .universal.bak 备份还原原始二进制文件
 python3 core/patch_agy.py --restore
@@ -125,6 +134,10 @@ agyp save exec2     # 执行号池 #2
 | `AGY_PLAN_MODEL` | *(空)* | `agyp plan` 默认附加的 `--model` 参数 |
 | `AGY_EXEC_MODEL` | *(空)* | `agyp exec` / `keepalive` 默认附加的 `--model` 参数 |
 | `AGYP_RESET_AFTER_SEC` | `1800` | 单账号稳定运行超过该秒数后重置连续切号计数 |
+| `AGYP_STARTUP_GRACE_SEC` | 常规 `3.0` / `-c` 会话 `8.0` | 启动后忽略限额正则匹配的静默保护窗（秒） |
+| `AGY_PROXY_URL` | *(自动探测)* | 显式指定自动注入的代理地址（如 `http://127.0.0.1:7890`） |
+| `AGY_DISABLE_AUTO_PROXY` | `0` | 设为 `1` 关闭 `agyud` / `agyp` 的本地代理端口自动探测 |
+| `AGYUD_SKIP_PTY` | `0` | 设为 `1` 让 `agyud` 不经 `--pty-exec` 守护直接 `exec agy` |
 
 #### 5. 配置 macOS 定时保活（LaunchAgent）
 复制 `launchd/com.local.agyp-keepalive.plist.example` 到 `~/Library/LaunchAgents/com.local.agyp-keepalive.plist`，将 `__AGYP_BIN__` 与 `__USER_HOME__` 替换为实际路径后加载：
@@ -166,6 +179,10 @@ agyp save exec2     # 执行号池 #2
 | `AGY_PLAN_MODEL` | *(空)* | `agyp plan` 默认附加的 `--model` 参数 |
 | `AGY_EXEC_MODEL` | *(空)* | `agyp exec` / `keepalive` 默认附加的 `--model` 参数 |
 | `AGYP_RESET_AFTER_SEC` | `1800` | 单账号稳定运行超过该秒数后重置连续切号计数 |
+| `AGYP_STARTUP_GRACE_SEC` | 常规 `3.0` / `-c` 会话 `8.0` | 启动后忽略限额正则匹配的静默保护窗（秒） |
+| `AGY_PROXY_URL` | *(自动探测)* | 显式指定自动注入的代理地址（如 `http://127.0.0.1:7890`） |
+| `AGY_DISABLE_AUTO_PROXY` | `0` | 设为 `1` 关闭 `agyud` / `agyp` 的本地代理端口自动探测 |
+| `AGYUD_SKIP_PTY` | `0` | 设为 `1` 让 `agyud` 不经 `--pty-exec` 守护直接 `exec agy` |
 | `AGYP_PWSH` | 自动探测 `pwsh.exe` | 指定 PowerShell 可执行文件路径 |
 
 #### 4. 配置 Windows 定时保活（任务计划程序）

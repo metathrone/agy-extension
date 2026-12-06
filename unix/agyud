@@ -1,6 +1,7 @@
 #!/bin/bash
 SCRIPT_DIR=$(python3 -c 'import os, sys; print(os.path.dirname(os.path.realpath(sys.argv[1])))' "$0")
 PATCH_SCRIPT="$(dirname "$SCRIPT_DIR")/core/patch_agy.py"
+AGYP_SCRIPT="$SCRIPT_DIR/agyp"
 MARKER_FILE="$HOME/.gemini/antigravity-cli/.last_patched_mtime"
 
 AGY_CMD=$(command -v agy 2>/dev/null || echo "/opt/homebrew/bin/agy")
@@ -8,6 +9,49 @@ AGY_CMD=$(command -v agy 2>/dev/null || echo "/opt/homebrew/bin/agy")
 if [ "$1" = "--patch-only" ]; then
     shift
     exec python3 "$PATCH_SCRIPT" --ensure --soft "$@"
+fi
+
+# 新开终端未显式执行 proxy 时，自动探测本机 Sparkle/Mihomo 等活跃代理端口并修正坏 NO_PROXY
+if [ "${AGY_DISABLE_AUTO_PROXY:-0}" != "1" ]; then
+    PROXY_EXPORTS=$(python3 -c '
+import os, shlex, socket
+if os.environ.get("AGY_PROXY_URL", "").strip():
+    u = os.environ["AGY_PROXY_URL"].strip()
+    for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+        print(f"export {k}={shlex.quote(u)}")
+    for k in ("no_proxy", "NO_PROXY"):
+        print(f"export {k}=localhost,127.0.0.1,::1")
+elif any(os.environ.get(k) for k in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")):
+    np = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    if "socks" in np or "://" in np:
+        print("export no_proxy=localhost,127.0.0.1,::1")
+        print("export NO_PROXY=localhost,127.0.0.1,::1")
+else:
+    for port, scheme in ((7890, "http"), (7897, "http"), (6152, "http"), (7891, "socks5"), (1080, "socks5"), (10808, "socks5")):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.05)
+        try:
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                u = f"{scheme}://127.0.0.1:{port}"
+                su = f"socks5://127.0.0.1:{port}"
+                for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+                    print(f"export {k}={shlex.quote(u)}")
+                for k in ("all_proxy", "ALL_PROXY"):
+                    print(f"export {k}={shlex.quote(su)}")
+                print("export no_proxy=localhost,127.0.0.1,::1")
+                print("export NO_PROXY=localhost,127.0.0.1,::1")
+                break
+        except OSError:
+            pass
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+' 2>/dev/null)
+    if [ -n "$PROXY_EXPORTS" ]; then
+        eval "$PROXY_EXPORTS"
+    fi
 fi
 
 if [ "${AGYUD_SKIP_PATCH:-0}" != "1" ]; then
@@ -32,6 +76,26 @@ print(p)
             echo "[agyud] Detected agy update or unpatched binary, ensuring patch..."
             python3 "$PATCH_SCRIPT" --ensure --soft || exit 1
         fi
+    fi
+fi
+
+# 交互终端直接运行 agyud 时，复用 agyp PTY 守护（无锁、不改凭证），避免 agy 退出阶段挂死 30s 或卡死终端
+if [ "${AGYUD_FROM_AGYP:-0}" != "1" ] && [ "${AGYUD_SKIP_PTY:-0}" != "1" ] && [ -t 0 ] && [ -t 1 ] && [ -x "$AGYP_SCRIPT" ]; then
+    USE_PTY=1
+    case "${1:-}" in
+        -h|--help|-v|--version|version|usage|login|logout|auth|doctor)
+            USE_PTY=0
+            ;;
+    esac
+    for arg in "$@"; do
+        case "$arg" in
+            -p|--prompt|--prompt=*)
+                USE_PTY=0
+                ;;
+        esac
+    done
+    if [ "$USE_PTY" = "1" ]; then
+        exec python3 "$AGYP_SCRIPT" --pty-exec "$AGY_CMD" --dangerously-skip-permissions "$@"
     fi
 fi
 
