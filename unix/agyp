@@ -53,7 +53,7 @@ ANSI_OTHER_RE = re.compile(
 # 仅用于只读识别双击 Ctrl+C（不改写任何转发给 agy 的原始键盘序列）
 KITTY_CSI_U_RE = re.compile(rb"\x1b\[(\d+(?::\d*)*);(\d+)(?::(\d+))?u")
 MODIFY_OTHER_KEYS_RE = re.compile(rb"\x1b\[27;(\d+);(\d+)~")
-INCOMPLETE_CSI_TAIL_RE = re.compile(rb"\x1b\[[0-9:;?]*$")
+INCOMPLETE_CSI_TAIL_RE = re.compile(rb"\x1b(?:\[[0-9:;?]*)?$")
 
 # 强制结束 TUI 子进程后复位终端私有模式（含 Kitty 键盘协议，防止 ^[[?5u 残留）
 TTY_RESET = (
@@ -119,6 +119,46 @@ def has_model_flag(args: list[str]) -> bool:
         if arg in ("-m", "--model") or arg.startswith("--model="):
             return True
     return False
+
+
+def has_resume_flag(args: list[str]) -> bool:
+    for arg in args:
+        if arg in ("-c", "--continue", "-r", "--resume") or arg.startswith("--resume="):
+            return True
+    return False
+
+
+def ensure_agy_patched(agy_bin: str) -> bool:
+    """Ensure underlying agy binary is patched in normal cooked terminal before entering raw PTY."""
+    if os.environ.get("AGYUD_SKIP_PATCH") == "1":
+        return False
+    bin_name = os.path.basename(agy_bin)
+    real_name = os.path.basename(os.path.realpath(agy_bin))
+    if bin_name != "agyud" and real_name != "agyud" and os.environ.get("AGY_PATCH_ON_UPGRADE") != "1":
+        return False
+    try:
+        res = subprocess.run(
+            [agy_bin, "--patch-only"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except Exception as exc:
+        print(f"[agyp] 警告: 预检查补丁失败 ({exc})，将继续启动。", file=sys.stderr)
+        return False
+
+    output = (res.stdout or "") + (res.stderr or "")
+    if res.returncode != 0:
+        msg = output.strip() or f"exit {res.returncode}"
+        print(f"[agyp] 警告: agy 自动适配未完全成功 ({msg})，将继续启动。", file=sys.stderr)
+        return False
+    if "[WARN]" in output:
+        for line in output.splitlines():
+            if "[WARN]" in line:
+                print(f"[agyp] {line}", file=sys.stderr)
+    elif "[+]" in output or "all patches applied" in output:
+        print("[agyp] 检测到 agy 升级，已完成自动适配签名。", file=sys.stderr)
+    return True
 
 
 def acquire_lock_with_warning():
@@ -265,12 +305,48 @@ def count_ctrl_c_presses(data: bytes) -> int:
     return count
 
 
-def run_pty_session(cmd: list[str]) -> tuple[bool, float]:
+def safe_kill_tree(pid: int, sig: int) -> None:
+    """Send signal to process group and leader pid, tolerating ESRCH/EPERM on macOS."""
+    for kill_fn in (os.killpg, os.kill):
+        try:
+            kill_fn(pid, sig)
+        except OSError:
+            pass
+
+
+def waitpid_bounded(pid: int, timeout_sec: float) -> bool:
+    """Poll waitpid(WNOHANG) up to timeout_sec; return True if child was reaped."""
+    deadline = time.monotonic() + max(timeout_sec, 0.0)
+    while True:
+        try:
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                return True
+        except ChildProcessError:
+            return True
+        except OSError:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def run_pty_session(cmd: list[str], skip_child_patch: bool = False) -> tuple[bool, float]:
     stdin_fd = sys.stdin.fileno()
     stdout_fd = sys.stdout.fileno()
     is_tty = os.isatty(stdin_fd) and os.isatty(stdout_fd)
     old_tty = termios.tcgetattr(stdin_fd) if is_tty else None
     init_ws = get_winsize(stdout_fd) if is_tty else None
+
+    try:
+        grace_default = "8.0" if has_resume_flag(cmd[1:]) else "3.0"
+        startup_grace = max(0.0, float(os.environ.get("AGYP_STARTUP_GRACE_SEC", grace_default)))
+    except ValueError:
+        startup_grace = 8.0 if has_resume_flag(cmd[1:]) else 3.0
+
+    child_env = os.environ.copy()
+    if skip_child_patch:
+        child_env["AGYUD_SKIP_PATCH"] = "1"
 
     master_fd, slave_fd = pty.openpty()
     if init_ws is not None:
@@ -296,9 +372,9 @@ def run_pty_session(cmd: list[str]) -> tuple[bool, float]:
             os.dup2(slave_fd, 2)
             if slave_fd > 2:
                 os.close(slave_fd)
-            for sig in (signal.SIGPIPE, signal.SIGINT, signal.SIGTERM, signal.SIGWINCH):
+            for sig in (signal.SIGPIPE, signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGWINCH):
                 signal.signal(sig, signal.SIG_DFL)
-            os.execvp(cmd[0], cmd)
+            os.execvpe(cmd[0], cmd, child_env)
         except Exception as exc:
             msg = f"[agyp] 启动失败 ({cmd[0]}): {exc}\r\n".encode("utf-8", errors="replace")
             try:
@@ -310,6 +386,14 @@ def run_pty_session(cmd: list[str]) -> tuple[bool, float]:
     os.close(slave_fd)
 
     prev_winch = signal.getsignal(signal.SIGWINCH)
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_hup = signal.getsignal(signal.SIGHUP)
+    terminate_requested = False
+
+    def on_parent_signal(signum, frame):
+        nonlocal terminate_requested
+        terminate_requested = True
+
     if is_tty:
         def on_winch(signum, frame):
             ws = get_winsize(stdout_fd)
@@ -317,10 +401,13 @@ def run_pty_session(cmd: list[str]) -> tuple[bool, float]:
                 set_winsize(master_fd, ws)
 
         signal.signal(signal.SIGWINCH, on_winch)
-        tty.setraw(stdin_fd)
+        signal.signal(signal.SIGTERM, on_parent_signal)
+        signal.signal(signal.SIGHUP, on_parent_signal)
+        tty.setraw(stdin_fd, termios.TCSANOW)
 
     start_time = time.monotonic()
     last_quota_scan = 0.0
+    last_wait_poll = 0.0
     last_ctrl_c = 0.0
     abort_deadline = None
     tail_buf = bytearray()
@@ -330,9 +417,51 @@ def run_pty_session(cmd: list[str]) -> tuple[bool, float]:
     user_abort = False
     reaped = False
     watch_stdin = is_tty
+    tty_restored = False
+
+    def restore_terminal(emit_reset: bool) -> None:
+        nonlocal tty_restored
+        if tty_restored:
+            return
+        tty_restored = True
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+        if not is_tty:
+            return
+        for sig, prev in (
+            (signal.SIGWINCH, prev_winch),
+            (signal.SIGTERM, prev_term),
+            (signal.SIGHUP, prev_hup),
+        ):
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
+        if old_tty is not None:
+            if emit_reset:
+                try:
+                    termios.tcflush(stdin_fd, termios.TCIFLUSH)
+                except OSError:
+                    pass
+            # 必须使用 TCSANOW：macOS 上 TCSADRAIN/TCSAFLUSH 会因 PTY 输出队列未排空或流控在 ioctl 永久阻塞
+            try:
+                termios.tcsetattr(stdin_fd, termios.TCSANOW, old_tty)
+            except OSError:
+                pass
+        if emit_reset:
+            try:
+                write_all(stdout_fd, TTY_RESET)
+            except OSError:
+                pass
 
     try:
         while True:
+            if terminate_requested:
+                user_abort = True
+                break
+
             watch_fds = [master_fd]
             if watch_stdin:
                 watch_fds.append(stdin_fd)
@@ -354,8 +483,8 @@ def run_pty_session(cmd: list[str]) -> tuple[bool, float]:
                 if not data:
                     break
                 write_all(stdout_fd, data)
-                # 启动前 3 秒不写入限额缓冲，避免恢复历史上下文中的旧报错误触发切号
-                if (now - start_time) >= 3.0:
+                # 启动前 N 秒不写入限额缓冲，避免恢复历史上下文 (-c/--resume) 中的旧报错误触发切号
+                if (now - start_time) >= startup_grace:
                     tail_buf.extend(data)
                     if len(tail_buf) > 8192:
                         del tail_buf[:-8192]
@@ -369,7 +498,7 @@ def run_pty_session(cmd: list[str]) -> tuple[bool, float]:
                 if not inp:
                     watch_stdin = False
                 else:
-                    # 原始字节零修改直通 PTY，完整保留 Warp 的 Kitty 协议与全部组合键
+                    # 原始字节零修改直通 PTY，完整保留终端 Kitty 协议与全部组合键
                     try:
                         write_all(master_fd, inp)
                     except OSError:
@@ -388,10 +517,15 @@ def run_pty_session(cmd: list[str]) -> tuple[bool, float]:
                         presses = count_ctrl_c_presses(parse_chunk)
 
                     if presses > 0:
-                        if presses >= 2 or (now - last_ctrl_c) <= 1.5:
+                        if abort_deadline is not None:
+                            # 第 3 次及以上 Ctrl+C 直接强制退出，避免等待优雅超时
+                            if (now - last_ctrl_c) >= 0.15:
+                                user_abort = True
+                                break
+                        elif presses >= 2 or (now - last_ctrl_c) <= 3.0:
                             # 给 agy 1.5 秒自行优雅退出；仅在卡死未退时由 agyp 兜底终止
-                            if abort_deadline is None:
-                                abort_deadline = now + 1.5
+                            abort_deadline = now + 1.5
+                            last_ctrl_c = now
                         else:
                             last_ctrl_c = now
 
@@ -403,7 +537,8 @@ def run_pty_session(cmd: list[str]) -> tuple[bool, float]:
                     quota_hit = True
                     break
 
-            if not rlist or abort_deadline is not None:
+            if not rlist or abort_deadline is not None or (now - last_wait_poll) >= 0.15:
+                last_wait_poll = now
                 try:
                     wpid, _ = os.waitpid(pid, os.WNOHANG)
                     if wpid == pid:
@@ -416,75 +551,29 @@ def run_pty_session(cmd: list[str]) -> tuple[bool, float]:
                     user_abort = True
                     break
     finally:
+        # 无论子进程是否卡在内核退出态，必须第一时间关闭 master_fd 并恢复终端原始模式与 Kitty 键盘状态！
+        restore_terminal(emit_reset=(quota_hit or user_abort))
+
         if (quota_hit or user_abort) and not reaped:
-            try:
-                os.killpg(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            wait_sec = 2.5 if quota_hit else 1.5
-            deadline = time.monotonic() + wait_sec
-            while time.monotonic() < deadline:
-                try:
-                    wpid, _ = os.waitpid(pid, os.WNOHANG)
-                    if wpid == pid:
-                        reaped = True
-                        break
-                except ChildProcessError:
-                    reaped = True
-                    break
-                time.sleep(0.05)
+            safe_kill_tree(pid, signal.SIGTERM)
+            wait_sec = 2.0 if quota_hit else 1.0
+            reaped = waitpid_bounded(pid, wait_sec)
             if not reaped:
-                try:
-                    os.killpg(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                try:
-                    os.waitpid(pid, 0)
-                except ChildProcessError:
-                    pass
-                reaped = True
+                safe_kill_tree(pid, signal.SIGKILL)
+                reaped = waitpid_bounded(pid, 1.5)
+                if not reaped:
+                    print(
+                        f"[agyp] 警告: 子进程 (pid={pid}) 退出挂起，已优先恢复终端控制权。",
+                        file=sys.stderr,
+                    )
         elif not reaped:
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline:
-                try:
-                    wpid, _ = os.waitpid(pid, os.WNOHANG)
-                    if wpid == pid:
-                        reaped = True
-                        break
-                except ChildProcessError:
-                    reaped = True
-                    break
-                time.sleep(0.05)
+            reaped = waitpid_bounded(pid, 1.5)
             if not reaped:
-                try:
-                    os.killpg(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    os.waitpid(pid, 0)
-                except ChildProcessError:
-                    pass
-
-        try:
-            os.close(master_fd)
-        except OSError:
-            pass
-
-        if is_tty:
-            try:
-                signal.signal(signal.SIGWINCH, prev_winch)
-            except (ValueError, OSError):
-                pass
-            if old_tty is not None:
-                try:
-                    termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_tty)
-                except OSError:
-                    pass
-            if quota_hit or user_abort:
-                try:
-                    write_all(stdout_fd, TTY_RESET)
-                except OSError:
-                    pass
+                safe_kill_tree(pid, signal.SIGTERM)
+                reaped = waitpid_bounded(pid, 1.0)
+            if not reaped:
+                safe_kill_tree(pid, signal.SIGKILL)
+                waitpid_bounded(pid, 1.0)
 
     return quota_hit, time.monotonic() - start_time
 
@@ -502,6 +591,7 @@ def run_with_auto_relay(start_role: str, initial_args: list[str]) -> None:
     consecutive_rotations = 0
 
     while True:
+        skip_child_patch = ensure_agy_patched(agy_bin)
         apply_token(current_role)
         executors = get_executors()
         max_rotations = max(len(executors), 1)
@@ -512,7 +602,7 @@ def run_with_auto_relay(start_role: str, initial_args: list[str]) -> None:
             cmd.extend(["--model", exec_model])
         cmd.extend(current_args)
 
-        quota_hit, elapsed = run_pty_session(cmd)
+        quota_hit, elapsed = run_pty_session(cmd, skip_child_patch=skip_child_patch)
         sync_back_token(current_role)
 
         if not quota_hit:
@@ -541,6 +631,7 @@ def run_with_auto_relay(start_role: str, initial_args: list[str]) -> None:
 
 def run_planner(args: list[str]) -> None:
     agy_bin = resolve_agy_bin()
+    skip_child_patch = ensure_agy_patched(agy_bin)
     plan_model = os.environ.get("AGY_PLAN_MODEL", "").strip()
     apply_token("planner")
     print("[agyp] 启动规划角色: planner")
@@ -550,22 +641,53 @@ def run_planner(args: list[str]) -> None:
         cmd.extend(["--model", plan_model])
     cmd.extend(args)
 
+    child_env = os.environ.copy()
+    if skip_child_patch:
+        child_env["AGYUD_SKIP_PATCH"] = "1"
+
+    stdin_fd = sys.stdin.fileno()
+    stdout_fd = sys.stdout.fileno()
+    is_tty = os.isatty(stdin_fd) and os.isatty(stdout_fd)
+    old_tty = termios.tcgetattr(stdin_fd) if is_tty else None
+    abnormal = False
     try:
-        subprocess.run(cmd)
+        res = subprocess.run(cmd, env=child_env)
+        if res.returncode != 0:
+            abnormal = True
     except KeyboardInterrupt:
-        pass
+        abnormal = True
     finally:
+        if is_tty and old_tty is not None:
+            if abnormal:
+                try:
+                    termios.tcflush(stdin_fd, termios.TCIFLUSH)
+                except OSError:
+                    pass
+            try:
+                termios.tcsetattr(stdin_fd, termios.TCSANOW, old_tty)
+            except OSError:
+                pass
+            if abnormal:
+                try:
+                    write_all(stdout_fd, TTY_RESET)
+                except OSError:
+                    pass
         sync_back_token("planner")
 
 
 def run_keepalive() -> None:
     agy_bin = resolve_agy_bin()
+    skip_child_patch = ensure_agy_patched(agy_bin)
     exec_model = os.environ.get("AGY_EXEC_MODEL", "").strip()
     prev_role = read_state() or "planner"
     profiles = sorted(PROFILE_DIR.glob("*.b64"), key=lambda p: natural_key(p.stem))
     if not profiles:
         print("[keepalive] 暂无 .b64 快照文件")
         return
+
+    child_env = os.environ.copy()
+    if skip_child_patch:
+        child_env["AGYUD_SKIP_PATCH"] = "1"
 
     for f in profiles:
         role = f.stem
@@ -574,7 +696,7 @@ def run_keepalive() -> None:
         if exec_model:
             cmd.extend(["--model", exec_model])
         cmd.extend(["-p", "reply ok"])
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=child_env)
         sync_back_token(role)
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         print(f"[keepalive] {now} 已刷新: {role}")
@@ -674,8 +796,12 @@ def run_usage(args: list) -> None:
         profiles = all_profiles
 
     agy_bin = resolve_agy_bin()
+    skip_child_patch = ensure_agy_patched(agy_bin)
     prev_role = read_state() or ""
     results = []
+    child_env = os.environ.copy()
+    if skip_child_patch:
+        child_env["AGYUD_SKIP_PATCH"] = "1"
 
     try:
         for idx, f in enumerate(profiles, 1):
@@ -688,6 +814,7 @@ def run_usage(args: list) -> None:
                 proc = subprocess.run(
                     [agy_bin, "usage", "--json"],
                     capture_output=True,
+                    env=child_env,
                     text=True,
                     encoding="utf-8",
                     errors="replace",

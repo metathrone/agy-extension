@@ -17,11 +17,12 @@ antigravity-cli (agy) 本地二进制调试与适配脚本 (macOS ARM64)
   2. 还原原始二进制文件 (如需回退):
      python3 "$HOME/gemini/tools/patch_agy.py" --restore
 
-  3. 日常使用 `agyu` 启动器 (自动检测是否需要重新 patch):
-     agyu [原有 agy 参数]
+  3. 日常使用 `agyud` 启动器 (自动检测是否需要重新 patch):
+     agyud [原有 agy 参数]
 """
 
 import argparse
+from contextlib import contextmanager
 import os
 import re
 import shutil
@@ -30,41 +31,66 @@ import subprocess
 import sys
 import time
 
+try:
+    import fcntl
+except ImportError:  # Windows 等非 POSIX 环境不支持 fcntl
+    fcntl = None
+
 SYM = b"google3/third_party/jetski/cli/backend/backend.IneligibilityFromResult"
 PATCH1 = bytes.fromhex("e0031faac0035fd6")  # mov x0, xzr; ret
 STACKGUARD = bytes.fromhex("900b40f9")      # ldr x16, [x28, #0x10]
 MARKERS = [
     os.path.expanduser("~/.gemini/antigravity-cli/.last_patched_mtime"),
 ]
+LOCK_PATH = os.path.expanduser("~/.gemini/antigravity-cli/.patch_agy.lock")
 
 
-def resolve_real_binary(unwrap_only=False):
+@contextmanager
+def patch_lock():
+    """Serialize concurrent patch_agy runs across terminals using flock when available."""
+    if fcntl is None:
+        yield
+        return
+    lock_dir = os.path.dirname(LOCK_PATH)
+    if not os.path.exists(os.path.dirname(lock_dir)):
+        yield
+        return
+    os.makedirs(lock_dir, exist_ok=True)
+    with open(LOCK_PATH, "a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def resolve_real_binary(unwrap_only=False, target_override=None):
     """Locate agy, unwrap Homebrew shell scripts, and thin universal binaries if needed."""
-    path = shutil.which("agy") or "/opt/homebrew/bin/agy"
+    path = target_override or shutil.which("agy") or "/opt/homebrew/bin/agy"
     if not os.path.exists(path):
-        sys.exit(f"[ERROR] not found: {path}")
+        raise RuntimeError(f"not found: {path}")
 
     # 1. 解析符号链接（例如 /opt/homebrew/bin/agy -> Caskroom/.../.homebrew-command-wrappers/agy）
     path = os.path.realpath(path)
 
     # 2. 穿透 Homebrew Cask 生成的 Shell Wrapper 脚本
     with open(path, "rb") as f:
-        header = f.read(512)
+        header = f.read(4096)
 
     if header.startswith(b"#!"):
         text = header.decode("utf-8", errors="ignore")
-        match = re.search(r'exec\s+["\']([^"\']+)["\']', text)
+        match = re.search(r'exec\s+(?:-[a-zA-Z]+\s+)?["\']([^"\']+)["\']', text)
         if match:
             real_bin = os.path.realpath(match.group(1))
             print(f"[*] unwrapped shell script -> {real_bin}")
             path = real_bin
         else:
-            sys.exit(f"[ERROR] found shell wrapper at {path}, but failed to parse target binary")
+            raise RuntimeError(f"found shell wrapper at {path}, but failed to parse target binary")
 
     if unwrap_only:
         return path
 
-    # 3. 检查是否为 Universal Binary (胖二进制)，若是则自动提取 arm64
+    # 3. 检查是否为 Universal Binary (胖二进制)，若是则自动提取 arm64（先写入临时文件再原子替换）
     with open(path, "rb") as f:
         magic = f.read(4)
 
@@ -74,32 +100,53 @@ def resolve_real_binary(unwrap_only=False):
         if not os.path.exists(uni_backup):
             shutil.copy2(path, uni_backup)
             print(f"[*] universal backup: {uni_backup}")
-        res = subprocess.run(
-            ["lipo", "-thin", "arm64", uni_backup, "-output", path],
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode != 0:
-            sys.exit(f"[ERROR] lipo failed: {res.stderr}")
+        tmp_thin = f"{path}.lipo_tmp.{os.getpid()}"
+        try:
+            res = subprocess.run(
+                ["lipo", "-thin", "arm64", uni_backup, "-output", tmp_thin],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"lipo failed: {res.stderr}")
+            shutil.copymode(path, tmp_thin)
+            os.replace(tmp_thin, path)
+        finally:
+            if os.path.exists(tmp_thin):
+                try:
+                    os.unlink(tmp_thin)
+                except OSError:
+                    pass
         print("[+] extracted arm64 binary")
 
     return path
 
 
-def restore_backup():
+def restore_backup(target_override=None):
     """Restore the original binary from .universal.bak or .bak."""
-    target_path = resolve_real_binary(unwrap_only=True)
+    target_path = resolve_real_binary(unwrap_only=True, target_override=target_override)
     uni_backup = target_path + ".universal.bak"
     std_backup = target_path + ".bak"
 
+    src = None
     if os.path.exists(uni_backup):
-        shutil.copy2(uni_backup, target_path)
-        print(f"[+] restored original universal binary from: {uni_backup}")
+        src = uni_backup
     elif os.path.exists(std_backup):
-        shutil.copy2(std_backup, target_path)
-        print(f"[+] restored original binary from: {std_backup}")
+        src = std_backup
     else:
         sys.exit(f"[ERROR] no backup file found (.bak or .universal.bak) for {target_path}")
+
+    tmp_restore = f"{target_path}.restore_tmp.{os.getpid()}"
+    try:
+        shutil.copy2(src, tmp_restore)
+        os.replace(tmp_restore, target_path)
+    finally:
+        if os.path.exists(tmp_restore):
+            try:
+                os.unlink(tmp_restore)
+            except OSError:
+                pass
+    print(f"[+] restored original binary from: {src}")
 
 
 def macho_text_section(data):
@@ -127,8 +174,8 @@ def macho_text_section(data):
 def find_func(data, text_va, text_off):
     """Locate symbol via Go pclntab. Returns (file_offset, va)."""
     hdr_idx = -1
-    for magic in (b"\xf1\xff\xff\xff\x00\x00\x04\x08",
-                  b"\xf2\xff\xff\xff\x00\x00\x04\x08"):
+    for ver in range(0xF1, 0x100):
+        magic = bytes([ver, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x04, 0x08])
         hdr_idx = data.find(magic)
         if hdr_idx != -1:
             break
@@ -203,6 +250,63 @@ def find_guarded_branch(data, text_va, text_off, text_size, func_va):
     raise RuntimeError("guarded branch not found; do a manual analysis (see guide)")
 
 
+def codesign_verify(path):
+    """Verify macOS code signature integrity; returns True if valid or non-macOS."""
+    if sys.platform != "darwin":
+        return True
+    res = subprocess.run(["codesign", "-v", path], capture_output=True, text=True)
+    return res.returncode == 0
+
+
+def adhoc_resign(path):
+    """Strip quarantine xattrs and apply ad-hoc signature with verification."""
+    if sys.platform != "darwin":
+        return
+    subprocess.run(["xattr", "-cr", path], capture_output=True)
+    res = None
+    for _ in range(3):
+        res = subprocess.run(
+            ["codesign", "-s", "-", "--force", path],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0 and codesign_verify(path):
+            print("[+] codesign ad-hoc re-signed & verified")
+            return
+        time.sleep(0.3)
+    err_msg = res.stderr if res else "unknown error"
+    raise RuntimeError(f"codesign failed: {err_msg}")
+
+
+def read_markers(markers):
+    """Read first existing integer mtime marker, or None."""
+    for marker in markers:
+        try:
+            with open(marker, "r") as mf:
+                val = mf.read().strip()
+                if val:
+                    return val
+        except OSError:
+            pass
+    return None
+
+
+def sync_markers(markers, cur_mtime):
+    """Write cur_mtime atomically into configured marker files whose grandparent exists."""
+    for marker in markers:
+        try:
+            marker_parent = os.path.dirname(marker)
+            if os.path.exists(os.path.dirname(marker_parent)):
+                os.makedirs(marker_parent, exist_ok=True)
+                tmp_marker = f"{marker}.tmp.{os.getpid()}"
+                with open(tmp_marker, "w") as mf:
+                    mf.write(cur_mtime)
+                os.replace(tmp_marker, marker)
+                print(f"[+] mtime marker synced: {marker}")
+        except Exception as e:
+            print(f"[WARN] marker {marker} sync failed: {e}")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="自动解析 Homebrew 包装路径并调试/适配本地 agy 二进制文件 (macOS ARM64)",
@@ -210,6 +314,7 @@ def main():
         epilog="""
 使用示例:
   python3 patch_agy.py             # 自动查找 agy、应用修改并重新进行 codesign 签名
+  python3 patch_agy.py --ensure    # 带文件锁检查 mtime，未 patch 或已升级时自动重签
   python3 patch_agy.py --restore   # 从自动生成的 .bak / .universal.bak 备份恢复原文件
         """
     )
@@ -218,92 +323,130 @@ def main():
         action="store_true",
         help="恢复备份的原始二进制文件，撤销所有修改"
     )
+    parser.add_argument(
+        "--ensure",
+        action="store_true",
+        help="带并发锁检查目标 mtime，已处理则快速跳过，否则应用 patch 并更新标记"
+    )
+    parser.add_argument(
+        "--soft",
+        action="store_true",
+        help="若上游改版导致符号/指令特征缺失，降级输出警告并正常退出而不阻断 agy 启动"
+    )
+    parser.add_argument(
+        "--target",
+        help="显式指定待检查或修改的 agy 可执行文件/包装路径（默认自动查找 PATH 中的 agy）"
+    )
+    parser.add_argument(
+        "--marker",
+        help="自定义 mtime 标记文件路径（主要用于测试，默认使用全局 MARKERS）"
+    )
     args = parser.parse_args()
+    markers = [args.marker] if args.marker else MARKERS
 
-    if args.restore:
-        restore_backup()
-        return
+    with patch_lock():
+        if args.restore:
+            restore_backup(target_override=args.target)
+            return
 
-    target_path = resolve_real_binary()
-    print(f"[*] target: {target_path}")
-    data = open(target_path, "rb").read()
-    text_va, text_off, text_size = macho_text_section(data)
-    print(f"[*] __text: va={hex(text_va)} fileoff={hex(text_off)} size={hex(text_size)}")
+        if args.ensure:
+            probe_path = resolve_real_binary(unwrap_only=True, target_override=args.target)
+            cur_mtime = str(int(os.path.getmtime(probe_path)))
+            saved_mtime = read_markers(markers)
+            if saved_mtime == cur_mtime and codesign_verify(probe_path):
+                print(f"[=] up-to-date (mtime={cur_mtime}), skipping patch")
+                return
 
-    foff, fva = find_func(data, text_va, text_off)
-    print(f"[*] IneligibilityFromResult: fileoff={hex(foff)} va={hex(fva)}")
-
-    writes = []
-    # Patch 1: prefer overwriting the stack-guard ldr (function prologue),
-    # otherwise the entry itself. Scan forward a little for the guard.
-    p1 = None
-    for delta in range(0, 0x100, 4):
-        if data[foff + delta:foff + delta + 4] == STACKGUARD:
-            p1 = foff + delta
-            break
-    if p1 is None:
-        p1 = foff
-    if data[p1:p1 + 8] == PATCH1:
-        print("[=] patch 1 already applied")
-    else:
-        writes.append((p1, PATCH1))
-        print(f"[*] patch 1 queued at {hex(p1)}")
-
-    boff, bva, target, already = find_guarded_branch(data, text_va, text_off, text_size, fva)
-    print(f"[*] patch 2 site: fileoff={hex(boff)} va={hex(bva)} success={hex(target)}")
-    if already:
-        print("[=] patch 2 already applied")
-    else:
-        disp = (target - bva) // 4
-        if not (-0x2000000 <= disp < 0x2000000) or (target - bva) % 4:
-            sys.exit("[ERROR] branch target out of range, aborting")
-        b_ins = struct.pack("<I", 0x14000000 | (disp & 0x03FFFFFF))
-        writes.append((boff, b_ins))
-        print("[*] patch 2 queued: cbz/cbnz -> b (unconditional)")
-
-    if writes:
-        backup = target_path + ".bak"
-        if not os.path.exists(backup):
-            shutil.copy2(target_path, backup)
-            print(f"[*] backup: {backup}")
-        with open(target_path, "r+b") as f:
-            for off, blob in writes:
-                f.seek(off)
-                f.write(blob)
-        with open(target_path, "rb") as f:
-            for off, blob in writes:
-                f.seek(off)
-                assert f.read(len(blob)) == blob
-        print("[+] all patches applied")
-
-    if sys.platform == "darwin":
-        subprocess.run(["xattr", "-cr", target_path], capture_output=True)
-        res = None
-        for attempt in range(3):
-            res = subprocess.run(["codesign", "-s", "-", "--force", target_path],
-                                 capture_output=True, text=True)
-            if res.returncode == 0:
-                print("[+] codesign ad-hoc re-signed")
-                break
-            time.sleep(0.5)
-        else:
-            err_msg = res.stderr if res else "unknown error"
-            sys.exit(f"[ERROR] codesign failed: {err_msg}")
-
-    cur_mtime = str(int(os.path.getmtime(target_path)))
-    for marker in MARKERS:
         try:
-            marker_parent = os.path.dirname(marker)
-            # Only create and write if the parent profile dir exists
-            if os.path.exists(os.path.dirname(marker_parent)):
-                os.makedirs(marker_parent, exist_ok=True)
-                with open(marker, "w") as mf:
-                    mf.write(cur_mtime)
-                print(f"[+] mtime marker synced: {marker}")
-        except Exception as e:
-            print(f"[WARN] marker {marker} sync failed: {e}")
+            target_path = resolve_real_binary(target_override=args.target)
+            print(f"[*] target: {target_path}")
+            with open(target_path, "rb") as tf:
+                data = tf.read()
 
-    print("\n[SUCCESS] agy patched and ready!")
+            text_va, text_off, text_size = macho_text_section(data)
+            print(f"[*] __text: va={hex(text_va)} fileoff={hex(text_off)} size={hex(text_size)}")
+
+            foff, fva = find_func(data, text_va, text_off)
+            print(f"[*] IneligibilityFromResult: fileoff={hex(foff)} va={hex(fva)}")
+
+            writes = []
+            # Patch 1: prefer overwriting the stack-guard ldr (function prologue),
+            # otherwise the entry itself. Scan forward a little for the guard.
+            p1 = None
+            for delta in range(0, 0x100, 4):
+                if data[foff + delta:foff + delta + 4] == STACKGUARD:
+                    p1 = foff + delta
+                    break
+            if p1 is None:
+                p1 = foff
+            if data[p1:p1 + 8] == PATCH1:
+                print("[=] patch 1 already applied")
+            else:
+                writes.append((p1, PATCH1))
+                print(f"[*] patch 1 queued at {hex(p1)}")
+
+            boff, bva, target, already = find_guarded_branch(data, text_va, text_off, text_size, fva)
+            print(f"[*] patch 2 site: fileoff={hex(boff)} va={hex(bva)} success={hex(target)}")
+            if already:
+                print("[=] patch 2 already applied")
+            else:
+                disp = (target - bva) // 4
+                if not (-0x2000000 <= disp < 0x2000000) or (target - bva) % 4:
+                    raise RuntimeError("branch target out of range")
+                b_ins = struct.pack("<I", 0x14000000 | (disp & 0x03FFFFFF))
+                writes.append((boff, b_ins))
+                print("[*] patch 2 queued: cbz/cbnz -> b (unconditional)")
+        except Exception as exc:
+            if args.soft:
+                print(f"[WARN] patch skipped ({exc}); continuing without aborting startup", file=sys.stderr)
+                return
+            sys.exit(f"[ERROR] {exc}")
+
+        if writes:
+            backup = target_path + ".bak"
+            if not os.path.exists(backup):
+                shutil.copy2(target_path, backup)
+                print(f"[*] backup: {backup}")
+            # 原子暂存并先完成重签名，再通过 os.replace 切换新 inode，避免 macOS 内核 vnode 签名缓存杀进程
+            tmp_path = f"{target_path}.patch_tmp.{os.getpid()}"
+            try:
+                shutil.copy2(target_path, tmp_path)
+                with open(tmp_path, "r+b") as f:
+                    for off, blob in writes:
+                        f.seek(off)
+                        f.write(blob)
+                with open(tmp_path, "rb") as f:
+                    for off, blob in writes:
+                        f.seek(off)
+                        assert f.read(len(blob)) == blob
+                shutil.copymode(target_path, tmp_path)
+                adhoc_resign(tmp_path)
+                os.replace(tmp_path, target_path)
+                print("[+] all patches applied atomically")
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+        elif sys.platform == "darwin" and not codesign_verify(target_path):
+            tmp_path = f"{target_path}.patch_tmp.{os.getpid()}"
+            try:
+                shutil.copy2(target_path, tmp_path)
+                shutil.copymode(target_path, tmp_path)
+                adhoc_resign(tmp_path)
+                os.replace(tmp_path, target_path)
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
+        cur_mtime = str(int(os.path.getmtime(target_path)))
+        sync_markers(markers, cur_mtime)
+
+        print("\n[SUCCESS] agy patched and ready!")
 
 
 if __name__ == "__main__":
