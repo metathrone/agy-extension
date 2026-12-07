@@ -387,6 +387,18 @@ def wincred_write(entry: dict) -> None:
         raise OSError(f"CredWriteW 失败 (WinError {ctypes.get_last_error()})")
 
 
+def wincred_delete(target_name: str = CRED_TARGET) -> bool:
+    advapi32.CredDeleteW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
+    advapi32.CredDeleteW.restype = wintypes.BOOL
+    ok = advapi32.CredDeleteW(target_name, CRED_TYPE_GENERIC, 0)
+    if not ok:
+        err = ctypes.get_last_error()
+        if err == ERROR_NOT_FOUND:
+            return False
+        raise OSError(f"CredDeleteW 失败 (WinError {err})")
+    return True
+
+
 def ensure_profile_dir() -> None:
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -487,7 +499,21 @@ def apply_token(role: str) -> None:
     write_state(role)
 
 
+def logout_token() -> None:
+    ensure_profile_dir()
+    deleted = wincred_delete(CRED_TARGET)
+    write_state("")
+    if deleted:
+        print(f"[agyp] 已清除 Windows 凭据 '{CRED_TARGET}' 及活动角色状态（已保存的 *.json 快照未受影响）。")
+    else:
+        print(f"[agyp] Windows 凭据 '{CRED_TARGET}' 不存在，已重置活动角色状态。")
+    print("[agyp] 请运行 agy 完成新账号登录后，再执行 agyp save <角色名>。")
+
+
 def sync_back_token(role: str) -> None:
+    active_role = read_state()
+    if active_role != role:
+        return
     try:
         entry = wincred_read(CRED_TARGET)
     except OSError:
@@ -1237,6 +1263,7 @@ def show_usage() -> None:
     print(
         "用法:\n"
         "  agyp save <角色名>        # 保存当前 Credential Manager 凭据为 DPAPI 快照 (planner / exec1 / exec2...)\n"
+        "  agyp logout               # 清除当前活动凭据与角色状态 (不影响已保存快照，方便登录新号后 save)\n"
         "  agyp plan [args...]       # 切换至 planner 前台启动\n"
         "  agyp exec [args...]       # 切到下一个 exec 账号空白启动，触发限额自动切号接力\n"
         "  agyp exec1 [args...]      # 指定 exec 账号空白启动，触发限额自动切号接力\n"
@@ -1258,6 +1285,9 @@ def main() -> None:
             print("用法: agyp save <planner|exec1|exec2|...>", file=sys.stderr)
             sys.exit(1)
         save_token(rest[0])
+        return
+    if mode == "logout":
+        logout_token()
         return
     if mode == "status":
         show_status()
