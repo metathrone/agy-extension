@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -619,6 +620,85 @@ def has_model_flag(args: list[str]) -> bool:
     return any(arg in ("-m", "--model") or arg.startswith("--model=") for arg in args)
 
 
+def has_resume_flag(args: list[str]) -> bool:
+    return any(arg in ("-c", "--continue", "-r", "--resume") or arg.startswith("--resume=") for arg in args)
+
+
+def ensure_local_proxy_env() -> None:
+    """Auto-detect local Clash/Sparkle/mihomo proxy if shell lacks proxy env vars."""
+    if os.environ.get("AGY_DISABLE_AUTO_PROXY") == "1":
+        return
+    explicit = os.environ.get("AGY_PROXY_URL", "").strip()
+    if explicit:
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+            os.environ[k] = explicit
+        os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
+        os.environ["NO_PROXY"] = "localhost,127.0.0.1,::1"
+        return
+    if any(os.environ.get(k) for k in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")):
+        no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+        if "socks" in no_proxy or "://" in no_proxy:
+            os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
+            os.environ["NO_PROXY"] = "localhost,127.0.0.1,::1"
+        return
+    for port, scheme in ((7890, "http"), (7897, "http"), (6152, "http"), (7891, "socks5"), (1080, "socks5"), (10808, "socks5")):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(0.05)
+        try:
+            if sock.connect_ex(("127.0.0.1", port)) == 0:
+                http_url = f"{scheme}://127.0.0.1:{port}"
+                socks_url = f"socks5://127.0.0.1:{port}"
+                for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+                    os.environ[k] = http_url
+                os.environ["all_proxy"] = socks_url
+                os.environ["ALL_PROXY"] = socks_url
+                os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
+                os.environ["NO_PROXY"] = "localhost,127.0.0.1,::1"
+                return
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def ensure_agy_patched(target: Path) -> bool:
+    """Ensure underlying agy binary is patched in normal cooked console before entering ConPTY."""
+    if os.environ.get("AGYUD_SKIP_PATCH") == "1":
+        return False
+    stem = target.stem.lower()
+    if stem != "agyud" and os.environ.get("AGY_PATCH_ON_UPGRADE") != "1":
+        return False
+    if target.suffix.lower() not in (".ps1",):
+        return False
+    try:
+        res = subprocess.run(
+            build_launch_cmd(target, ["--patch-only"]),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+    except Exception as exc:
+        print(f"[agyp] 警告: 预检查补丁失败 ({exc})，将继续启动。", file=sys.stderr)
+        return False
+    output = (res.stdout or "") + (res.stderr or "")
+    if res.returncode != 0:
+        msg = output.strip() or f"exit {res.returncode}"
+        print(f"[agyp] 警告: agy 自动适配未完全成功 ({msg})，将继续启动。", file=sys.stderr)
+        return False
+    if "[WARN]" in output:
+        for line in output.splitlines():
+            if "[WARN]" in line:
+                print(f"[agyp] {line}", file=sys.stderr)
+    elif "[+]" in output or "all patches applied" in output:
+        print("[agyp] 检测到 agy 升级，已完成自动适配签名。", file=sys.stderr)
+    return True
+
+
 def get_console_size(h_stdout) -> tuple[int, int]:
     csbi = CONSOLE_SCREEN_BUFFER_INFO()
     if kernel32.GetConsoleScreenBufferInfo(h_stdout, ctypes.byref(csbi)):
@@ -757,7 +837,25 @@ def normalize_vt_input(data: bytes) -> tuple[bytes, int]:
     return out, presses
 
 
-def run_conpty_session(cmd: list[str]) -> tuple[bool, float]:
+def run_conpty_session(
+    cmd: list[str],
+    skip_child_patch: bool = False,
+    enable_quota_watch: bool = True,
+) -> tuple[bool, float]:
+    prev_skip = os.environ.get("AGYUD_SKIP_PATCH")
+    if skip_child_patch:
+        os.environ["AGYUD_SKIP_PATCH"] = "1"
+    try:
+        return _run_conpty_session_impl(cmd, enable_quota_watch=enable_quota_watch)
+    finally:
+        if skip_child_patch:
+            if prev_skip is None:
+                os.environ.pop("AGYUD_SKIP_PATCH", None)
+            else:
+                os.environ["AGYUD_SKIP_PATCH"] = prev_skip
+
+
+def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) -> tuple[bool, float]:
     h_stdin = kernel32.GetStdHandle(STD_INPUT_HANDLE)
     h_stdout = kernel32.GetStdHandle(STD_OUTPUT_HANDLE)
     orig_in_mode = wintypes.DWORD(0)
@@ -947,7 +1045,7 @@ def run_conpty_session(cmd: list[str]) -> tuple[bool, float]:
             if user_abort_event.is_set():
                 break
             now = time.monotonic()
-            if (now - start_time) >= 3.0 and (now - last_quota_scan) >= 0.25:
+            if enable_quota_watch and (now - start_time) >= 3.0 and (now - last_quota_scan) >= 0.25:
                 snapshot = None
                 with tail_lock:
                     if tail_dirty:
@@ -1011,6 +1109,7 @@ def run_with_auto_relay(start_role: str, initial_args: list[str]) -> None:
     consecutive_rotations = 0
 
     while True:
+        skip_child_patch = ensure_agy_patched(target)
         apply_token(current_role)
         executors = get_executors()
         max_rotations = max(len(executors), 1)
@@ -1021,7 +1120,7 @@ def run_with_auto_relay(start_role: str, initial_args: list[str]) -> None:
             role_args = ["--model", exec_model, *role_args]
         cmd = build_launch_cmd(target, role_args)
 
-        quota_hit, elapsed = run_conpty_session(cmd)
+        quota_hit, elapsed = run_conpty_session(cmd, skip_child_patch=skip_child_patch)
         sync_back_token(current_role)
 
         if not quota_hit:
@@ -1044,14 +1143,19 @@ def run_with_auto_relay(start_role: str, initial_args: list[str]) -> None:
 
 def run_planner(args: list[str]) -> None:
     target = resolve_agy_target()
+    skip_child_patch = ensure_agy_patched(target)
     plan_model = os.environ.get("AGY_PLAN_MODEL", "").strip()
     apply_token("planner")
     print("[agyp] 启动规划角色: planner", flush=True)
     role_args = list(args)
     if plan_model and not has_model_flag(role_args):
         role_args = ["--model", plan_model, *role_args]
+    child_env = os.environ.copy()
+    child_env["AGYUD_FROM_AGYP"] = "1"
+    if skip_child_patch:
+        child_env["AGYUD_SKIP_PATCH"] = "1"
     try:
-        subprocess.run(build_launch_cmd(target, role_args))
+        subprocess.run(build_launch_cmd(target, role_args), env=child_env)
     except KeyboardInterrupt:
         pass
     finally:
@@ -1060,17 +1164,21 @@ def run_planner(args: list[str]) -> None:
 
 def run_keepalive() -> None:
     target = resolve_agy_target()
+    skip_child_patch = ensure_agy_patched(target)
     exec_model = os.environ.get("AGY_EXEC_MODEL", "").strip()
     prev_role = read_state() or "planner"
     profiles = sorted(PROFILE_DIR.glob("*.json"), key=lambda p: natural_key(p.stem))
     if not profiles:
         print("[keepalive] 暂无 .json 快照文件")
         return
+    child_env = os.environ.copy()
+    if skip_child_patch:
+        child_env["AGYUD_SKIP_PATCH"] = "1"
     for f in profiles:
         role = f.stem
         apply_token(role)
         role_args = ["--model", exec_model, "-p", "reply ok"] if exec_model else ["-p", "reply ok"]
-        subprocess.run(build_launch_cmd(target, role_args), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(build_launch_cmd(target, role_args), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=child_env)
         sync_back_token(role)
         print(f"[keepalive] {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} 已刷新: {role}")
     if (PROFILE_DIR / f"{prev_role}.json").is_file():
@@ -1275,10 +1383,19 @@ def show_usage() -> None:
 
 
 def main() -> None:
-    ensure_profile_dir()
+    ensure_local_proxy_env()
     args = sys.argv[1:]
     mode = args[0] if args else "status"
     rest = args[1:]
+
+    if mode == "--pty-exec":
+        if not rest:
+            print("用法: agyp --pty-exec <command> [args...]", file=sys.stderr)
+            sys.exit(1)
+        run_conpty_session(rest, skip_child_patch=True, enable_quota_watch=False)
+        return
+
+    ensure_profile_dir()
 
     if mode == "save":
         if not rest:

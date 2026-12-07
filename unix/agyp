@@ -244,6 +244,20 @@ def keychain_write(token: str) -> None:
         sys.exit(1)
 
 
+def keychain_delete() -> bool:
+    res = subprocess.run(
+        ["security", "delete-generic-password", "-s", "gemini", "-a", "antigravity"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode == 0:
+        return True
+    err = (res.stderr or "") + (res.stdout or "")
+    if "could not be found" in err.lower() or res.returncode == 44:
+        return False
+    raise OSError(err.strip() or f"security delete-generic-password exit {res.returncode}")
+
+
 def save_token(role: str) -> None:
     ensure_profile_dir()
     raw_token = keychain_read()
@@ -279,7 +293,20 @@ def apply_token(role: str) -> None:
     write_state(role)
 
 
+def logout_token() -> None:
+    ensure_profile_dir()
+    deleted = keychain_delete()
+    write_state("")
+    if deleted:
+        print("[agyp] 已清除 Keychain 中当前活动凭证并重置角色状态（已保存的 *.b64 快照未受影响）。")
+    else:
+        print("[agyp] Keychain 中未找到当前活动凭证，已重置角色状态。")
+    print("[agyp] 请运行 agy 完成新账号登录后，再执行 agyp save <角色名>。")
+
+
 def sync_back_token(role: str) -> None:
+    if read_state() != role:
+        return
     latest = keychain_read()
     if latest:
         token_file = PROFILE_DIR / f"{role}.b64"
@@ -968,6 +995,7 @@ def show_usage() -> None:
     print(
         "用法:\n"
         "  agyp save <角色名>        # 保存当前 Keychain 账号为快照 (planner / exec1 / exec2...)\n"
+        "  agyp logout               # 清除当前活动凭证与角色状态 (不影响已保存快照，方便登录新号后 save)\n"
         "  agyp plan [args...]       # 切换至 planner 前台启动\n"
         "  agyp exec [args...]       # 切到下一个 exec 账号空白启动，触发限额自动切号接力\n"
         "  agyp exec1 [args...]      # 指定 exec 账号空白启动，触发限额自动切号接力\n"
@@ -998,6 +1026,10 @@ def main() -> None:
             print("用法: agyp save <planner|exec1|exec2|...>", file=sys.stderr)
             sys.exit(1)
         save_token(rest[0])
+        return
+
+    if mode == "logout":
+        logout_token()
         return
 
     if mode == "status":
