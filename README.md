@@ -153,19 +153,23 @@ launchctl load ~/Library/LaunchAgents/com.local.agyp-keepalive.plist
 Windows 版通过 `windows/agyp.ps1` 调用 `windows/agyp.py`（由 `windows/install.ps1` 部署至 `%USERPROFILE%\gemini\tools\agyp.py`），直接基于 Win32 **凭据管理器（Credential Manager）+ DPAPI 加密**与 **ConPTY 伪终端**实现与 macOS 版完全对等的多账号管理与限额自动接力能力。
 
 #### 1. 保存多账号快照
-先用 `agy` 登录第一个账号，执行 `agyp save` 将当前 Windows 凭据管理器中的登录条目（默认 `gemini:antigravity`）经 **Windows DPAPI (`crypt32`)** 加密后保存至 `%USERPROFILE%\.gemini\profiles\<角色名>.json`：
+先用 `agy`（或 `agyud`）登录第一个账号，执行 `agyp save` 将当前 Windows 凭据管理器中的登录条目（默认 `gemini:antigravity`）经 **Windows DPAPI (`crypt32`)** 加密后保存至 `%USERPROFILE%\.gemini\profiles\<角色名>.json`：
 ```powershell
 agyp save planner   # 规划专用账号
-# 退出并登录下一个账号后：
+
+# 如需新增或替换其他角色账号，先清除当前活动凭据，再重新登录并保存：
+agyp logout         # 清除当前活动凭据与角色状态（不影响已有快照）
+agyud               # 或 agy，在新会话中完成下一个账号登录
 agyp save exec1     # 执行号池 #1
-agyp save exec2     # 执行号池 #2
 ```
 
 #### 2. 日常核心命令
 | 命令 | 说明 |
 | :--- | :--- |
 | `agyp status` | 查看当前激活角色、凭据目标条目、已识别的 `exec*` 号池及各 `.json` 快照更新时间 |
-| `agyp plan [args...]` | 切换至 `planner` 账号前台启动，退出时自动将刷新后的凭据回写到 DPAPI 快照 |
+| `agyp save <角色名>` | 将当前 Windows 凭据管理器中的登录凭据保存为 `<角色名>.json` 快照 |
+| `agyp logout` | 清除 Windows 凭据管理器中的当前活动凭据并重置 `.current_role`，**不影响任何已保存快照**，便于安全登录新账号后再 `save` |
+| `agyp plan [args...]` | 切换至 `planner` 账号前台启动，退出时仅在活动角色仍为 `planner` 时回写刷新后的凭据（防止并发切号或 `logout` 后覆盖其他角色） |
 | `agyp exec [args...]` | 切到号池中下一个 `exec*` 账号启动；通过 **ConPTY + Job Object** 实时监听输出，命中配额受限 / `HTTP 429` 时自动优雅终止当前会话、切至下一个执行账号并注入 `%USERPROFILE%\gemini\plans` 续跑指令 |
 | `agyp exec1 [args...]` | 指定 `exec1` 启动，同样具备 ConPTY 限额自动切号接力能力 |
 | `agyp relay` | 手动切到下一个 `exec*` 账号，并立即注入计划文件断点续跑指令 |
