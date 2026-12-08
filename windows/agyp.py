@@ -741,10 +741,13 @@ def create_kill_on_close_job():
     return h_job
 
 
-KITTY_CSI_U_RE = re.compile(rb"\x1b\[(\d+(?::\d*)*)(?:;(\d+)(?::(\d+))?)?u")
+KITTY_CSI_U_RE = re.compile(rb"\x1b\[(\d+(?::\d*)*)(?:;(\d*)(?::(\d*))?(?:;[0-9:]*)?)?u")
 MODIFY_OTHER_KEYS_RE = re.compile(rb"\x1b\[27;(\d+);(\d+)~")
 WIN32_INPUT_RE = re.compile(rb"\x1b\[(\d*);(\d*);(\d*);(\d*);(\d*);(\d*)_")
-INCOMPLETE_CSI_TAIL_RE = re.compile(rb"\x1b\[[0-9:;?]*$")
+INCOMPLETE_CSI_TAIL_RE = re.compile(rb"\x1b\[[0-9:;?=>]*$")
+WIN32_ESC_PRESS = b"\x1b[27;1;27;1;0;1_\x1b[27;1;27;0;0;1_"
+TRAILING_ESC_RE = re.compile(rb"\x1b+$")
+UNCLOSED_ST_ESC_TAIL_RE = re.compile(rb"\x1b[\]P_^X][^\x07\x1b]*\x1b$")
 
 
 def map_ctrl_code(code: int) -> bytes | None:
@@ -789,14 +792,18 @@ def normalize_vt_input(data: bytes) -> tuple[bytes, int]:
         elif mask == 1 and codes[0] == 9:
             return b"\x1b[Z"
         elif mask == 0:
-            plain = {13: b"\r", 9: b"\t", 27: b"\x1b", 127: b"\x7f"}.get(codes[0])
+            if codes[0] == 27:
+                # ConPTY stops flushing lone 0x1B after win32-input sequences; emit explicit Win32 VK_ESCAPE press.
+                return WIN32_ESC_PRESS
+            plain = {13: b"\r", 9: b"\t", 127: b"\x7f"}.get(codes[0])
             if plain is not None:
                 return plain
         return m.group(0)
 
     def repl_mok(m: re.Match[bytes]) -> bytes:
         nonlocal presses
-        mask = (int(m.group(1)) - 1) & 0x3F
+        mod = int(m.group(1))
+        mask = ((mod - 1) & 0x3F) if mod > 0 else 0
         keycode = int(m.group(2))
         if mask in (4, 6):
             ctrl_byte = map_ctrl_code(keycode)
@@ -807,7 +814,7 @@ def normalize_vt_input(data: bytes) -> tuple[bytes, int]:
         elif mask == 1 and keycode == 9:
             return b"\x1b[Z"
         elif mask == 0 and keycode == 27:
-            return b"\x1b"
+            return WIN32_ESC_PRESS
         return m.group(0)
 
     def repl_win32(m: re.Match[bytes]) -> bytes:
@@ -830,14 +837,17 @@ def normalize_vt_input(data: bytes) -> tuple[bytes, int]:
                 unit = (b"\x1b" + ctrl_byte) if has_alt else ctrl_byte
                 return unit * rc
         elif has_shift and not has_ctrl and not has_alt and vk == 9:
-            return (b"\x1b[Z" * rc) if kd == 1 else b""
-        elif not has_ctrl and not has_alt and not has_shift and (vk == 27 or uc == 27):
-            return (b"\x1b" * rc) if kd == 1 else b""
+            return (b"\x1b[Z" * rc) if kd != 0 else b""
+        elif not has_ctrl and not has_alt and not has_shift and vk == 27:
+            # Match vk == 27 only; vk == 0, uc == 27 is a synthesized VT escape prefix (e.g. arrows/CSI replies).
+            return (WIN32_ESC_PRESS * rc) if kd != 0 else b""
         return m.group(0)
 
     out = KITTY_CSI_U_RE.sub(repl_kitty, data)
     out = MODIFY_OTHER_KEYS_RE.sub(repl_mok, out)
     out = WIN32_INPUT_RE.sub(repl_win32, out)
+    if out.endswith(b"\x1b") and not UNCLOSED_ST_ESC_TAIL_RE.search(out):
+        out = TRAILING_ESC_RE.sub(lambda m: WIN32_ESC_PRESS * len(m.group(0)), out)
     return out, presses
 
 
