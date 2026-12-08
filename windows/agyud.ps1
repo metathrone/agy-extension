@@ -141,7 +141,7 @@ if ($env:AGYUD_SKIP_PATCH -ne "1") {
         if ($curMtime -ne $savedMtime) {
             Write-Host "[agyud] Detected agy update or unpatched binary, patching..." -ForegroundColor Cyan
             $script:PatchExitCode = 0
-            Invoke-PythonPatch
+            Invoke-PythonPatch -ExtraArgs @("--ensure", "--soft")
             if ($script:PatchExitCode -ne 0) { exit $script:PatchExitCode }
         }
     }
