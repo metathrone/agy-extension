@@ -55,6 +55,46 @@ ANSI_OTHER_RE = re.compile(
 KITTY_CSI_U_RE = re.compile(rb"\x1b\[(\d+(?::\d*)*);(\d+)(?::(\d+))?u")
 MODIFY_OTHER_KEYS_RE = re.compile(rb"\x1b\[27;(\d+);(\d+)~")
 INCOMPLETE_CSI_TAIL_RE = re.compile(rb"\x1b(?:\[[0-9:;?]*)?$")
+ENTER_WIN32_RE = re.compile(rb"\x1b\[13;\d*;\d*;(\d+);(\d*);(\d*)_")
+ENTER_KITTY_RE = re.compile(rb"\x1b\[13(?::\d*)*(?:;(\d*)(?::(\d*))?(?:;[0-9:]*)?)?u")
+
+
+def has_enter_key(data: bytes) -> bool:
+    if b"\r" in data or b"\n" in data:
+        return True
+    for m in ENTER_KITTY_RE.finditer(data):
+        mod = int(m.group(1)) if m.group(1) else 1
+        event_type = int(m.group(2)) if m.group(2) else 1
+        if ((mod - 1) & 0x3F) == 0 and event_type != 3:
+            return True
+    for m in ENTER_WIN32_RE.finditer(data):
+        kd = int(m.group(1) or 0)
+        cs = int(m.group(2) or 0)
+        if kd != 0 and (cs & 0x000F) == 0:
+            return True
+    return False
+
+
+def record_quota_windows(text: str, windows: set[str]) -> None:
+    for m in QUOTA_PATTERN.finditer(text):
+        snippet = text[max(0, m.start() - 35) : min(len(text), m.end() + 45)].strip().lower()
+        if snippet:
+            windows.add(snippet)
+
+
+def has_new_quota_match(text: str, baseline_windows: set[str]) -> bool:
+    for m in QUOTA_PATTERN.finditer(text):
+        match_len = m.end() - m.start()
+        snippet = text[max(0, m.start() - 35) : min(len(text), m.end() + 45)].strip().lower()
+        is_baseline = any(
+            snippet == b
+            or (len(b) > match_len + 10 and b in snippet)
+            or (len(snippet) > match_len + 10 and snippet in b)
+            for b in baseline_windows
+        )
+        if not is_baseline:
+            return True
+    return False
 
 # 强制结束 TUI 子进程后复位终端私有模式（含 Kitty 键盘协议、滚动区与残留底部 UI，防止 ^[[?5u / 滚动锁定 / 残留输出）
 TTY_RESET = (
@@ -133,6 +173,20 @@ def has_resume_flag(args: list[str]) -> bool:
         if arg in ("-c", "--continue", "-r", "--resume") or arg.startswith("--resume="):
             return True
     return False
+
+
+def has_prompt_flag(args: list[str]) -> bool:
+    return any(
+        arg in ("-p", "--print", "--prompt", "-i", "--prompt-interactive")
+        or arg.startswith(("--print=", "--prompt=", "--prompt-interactive="))
+        for arg in args
+    )
+
+
+def build_relay_args(extra_args: list[str]) -> list[str]:
+    if has_prompt_flag(extra_args):
+        return list(extra_args)
+    return ["-i", DEFAULT_RELAY_PROMPT, *extra_args]
 
 
 def ensure_local_proxy_env() -> None:
@@ -422,11 +476,13 @@ def run_pty_session(
     old_tty = termios.tcgetattr(stdin_fd) if is_tty else None
     init_ws = get_winsize(stdout_fd) if is_tty else None
 
+    is_resume_session = has_resume_flag(cmd[1:])
+    is_resume_only = is_resume_session and not has_prompt_flag(cmd[1:])
     try:
-        grace_default = "8.0" if has_resume_flag(cmd[1:]) else "3.0"
+        grace_default = "8.0" if is_resume_session else "3.0"
         startup_grace = max(0.0, float(os.environ.get("AGYP_STARTUP_GRACE_SEC", grace_default)))
     except ValueError:
-        startup_grace = 8.0 if has_resume_flag(cmd[1:]) else 3.0
+        startup_grace = 8.0 if is_resume_session else 3.0
 
     child_env = os.environ.copy()
     child_env["AGYUD_FROM_AGYP"] = "1"
@@ -497,8 +553,11 @@ def run_pty_session(
     abort_deadline = None
     tui_exit_deadline = None
     tail_buf = bytearray()
+    baseline_buf = bytearray()
+    baseline_windows: set[str] = set()
     exit_tail_buf = bytearray()
     tail_dirty = False
+    quota_armed = not is_resume_only
     esc_buf = b""
     quota_hit = False
     user_abort = False
@@ -506,6 +565,11 @@ def run_pty_session(
     reaped = False
     watch_stdin = is_tty
     tty_restored = False
+
+    def flush_baseline() -> None:
+        if baseline_buf:
+            record_quota_windows(clean_ansi(bytes(baseline_buf)), baseline_windows)
+            baseline_buf.clear()
 
     def restore_terminal(emit_reset: bool) -> None:
         nonlocal tty_restored
@@ -583,12 +647,20 @@ def run_pty_session(
                     ):
                         if tui_exit_deadline is None:
                             tui_exit_deadline = now + 1.2
-                # 启动前 N 秒不写入限额缓冲，避免恢复历史上下文 (-c/--resume) 中的旧报错误触发切号
-                if enable_quota_watch and (now - start_time) >= startup_grace:
-                    tail_buf.extend(data)
-                    if len(tail_buf) > 8192:
-                        del tail_buf[:-8192]
-                    tail_dirty = True
+                # 启动前 N 秒及 -c/-r 首次提交提示词前仅记录历史限额片段作为基线，不触发切号
+                if enable_quota_watch:
+                    if not quota_armed or (now - start_time) < startup_grace:
+                        if is_resume_session:
+                            baseline_buf.extend(data)
+                            if len(baseline_buf) > 16384:
+                                record_quota_windows(clean_ansi(bytes(baseline_buf)), baseline_windows)
+                                del baseline_buf[:-2048]
+                    else:
+                        flush_baseline()
+                        tail_buf.extend(data)
+                        if len(tail_buf) > 8192:
+                            del tail_buf[:-8192]
+                        tail_dirty = True
 
             if watch_stdin and stdin_fd in rlist:
                 try:
@@ -605,6 +677,7 @@ def run_pty_session(
                         break
                     if not esc_buf and b"\x03" not in inp and b"\x1b" not in inp:
                         presses = 0
+                        entered = b"\r" in inp or b"\n" in inp
                     else:
                         combined = esc_buf + inp
                         tail_m = INCOMPLETE_CSI_TAIL_RE.search(combined)
@@ -614,7 +687,15 @@ def run_pty_session(
                         else:
                             parse_chunk = combined
                             esc_buf = b""
+                        entered = has_enter_key(parse_chunk)
                         presses = count_ctrl_c_presses(parse_chunk)
+
+                    if is_resume_session and entered:
+                        if not quota_armed:
+                            flush_baseline()
+                            quota_armed = True
+                        tail_buf.clear()
+                        tail_dirty = False
 
                     if presses > 0:
                         if abort_deadline is not None:
@@ -630,10 +711,17 @@ def run_pty_session(
                             last_ctrl_c = now
 
             # 250ms 节流异步扫描限额，彻底消除打字/高频刷屏时的同步正则开销
-            if tail_dirty and (now - last_quota_scan) >= 0.25:
+            if quota_armed and tail_dirty and (now - last_quota_scan) >= 0.25:
                 last_quota_scan = now
                 tail_dirty = False
-                if QUOTA_PATTERN.search(clean_ansi(bytes(tail_buf))):
+                flush_baseline()
+                cleaned_snap = clean_ansi(bytes(tail_buf))
+                matched = (
+                    has_new_quota_match(cleaned_snap, baseline_windows)
+                    if is_resume_session and baseline_windows
+                    else bool(QUOTA_PATTERN.search(cleaned_snap))
+                )
+                if matched:
                     quota_hit = True
                     break
 
@@ -728,7 +816,7 @@ def run_with_auto_relay(start_role: str, initial_args: list[str]) -> None:
             file=sys.stderr,
         )
         current_role = next_role
-        current_args = [DEFAULT_RELAY_PROMPT]
+        current_args = ["-i", DEFAULT_RELAY_PROMPT]
         time.sleep(1.0)
 
 
@@ -1055,7 +1143,7 @@ def main() -> None:
             run_with_auto_relay(start_role, rest)
         elif mode == "relay":
             start_role = next_executor_after(read_state())
-            run_with_auto_relay(start_role, [DEFAULT_RELAY_PROMPT, *rest])
+            run_with_auto_relay(start_role, build_relay_args(rest))
         elif mode.startswith("exec"):
             run_with_auto_relay(mode, rest)
         elif mode == "keepalive":

@@ -631,6 +631,20 @@ def has_resume_flag(args: list[str]) -> bool:
     return any(arg in ("-c", "--continue", "-r", "--resume") or arg.startswith("--resume=") for arg in args)
 
 
+def has_prompt_flag(args: list[str]) -> bool:
+    return any(
+        arg in ("-p", "--print", "--prompt", "-i", "--prompt-interactive")
+        or arg.startswith(("--print=", "--prompt=", "--prompt-interactive="))
+        for arg in args
+    )
+
+
+def build_relay_args(extra_args: list[str]) -> list[str]:
+    if has_prompt_flag(extra_args):
+        return list(extra_args)
+    return ["-i", DEFAULT_RELAY_PROMPT, *extra_args]
+
+
 def ensure_local_proxy_env() -> None:
     """Auto-detect local Clash/Sparkle/mihomo proxy if shell lacks proxy env vars."""
     if os.environ.get("AGY_DISABLE_AUTO_PROXY") == "1":
@@ -755,6 +769,46 @@ INCOMPLETE_CSI_TAIL_RE = re.compile(rb"\x1b\[[0-9:;?=>]*$")
 WIN32_ESC_PRESS = b"\x1b[27;1;27;1;0;1_\x1b[27;1;27;0;0;1_"
 TRAILING_ESC_RE = re.compile(rb"\x1b+$")
 UNCLOSED_ST_ESC_TAIL_RE = re.compile(rb"\x1b[\]P_^X][^\x07\x1b]*\x1b$")
+ENTER_WIN32_RE = re.compile(rb"\x1b\[13;\d*;\d*;(\d+);(\d*);(\d*)_")
+ENTER_KITTY_RE = re.compile(rb"\x1b\[13(?::\d*)*(?:;(\d*)(?::(\d*))?(?:;[0-9:]*)?)?u")
+
+
+def has_enter_key(data: bytes) -> bool:
+    if b"\r" in data or b"\n" in data:
+        return True
+    for m in ENTER_KITTY_RE.finditer(data):
+        mod = int(m.group(1)) if m.group(1) else 1
+        event_type = int(m.group(2)) if m.group(2) else 1
+        if ((mod - 1) & 0x3F) == 0 and event_type != 3:
+            return True
+    for m in ENTER_WIN32_RE.finditer(data):
+        kd = int(m.group(1) or 0)
+        cs = int(m.group(2) or 0)
+        if kd != 0 and (cs & 0x000F) == 0:
+            return True
+    return False
+
+
+def record_quota_windows(text: str, windows: set[str]) -> None:
+    for m in QUOTA_PATTERN.finditer(text):
+        snippet = text[max(0, m.start() - 35) : min(len(text), m.end() + 45)].strip().lower()
+        if snippet:
+            windows.add(snippet)
+
+
+def has_new_quota_match(text: str, baseline_windows: set[str]) -> bool:
+    for m in QUOTA_PATTERN.finditer(text):
+        match_len = m.end() - m.start()
+        snippet = text[max(0, m.start() - 35) : min(len(text), m.end() + 45)].strip().lower()
+        is_baseline = any(
+            snippet == b
+            or (len(b) > match_len + 10 and b in snippet)
+            or (len(snippet) > match_len + 10 and snippet in b)
+            for b in baseline_windows
+        )
+        if not is_baseline:
+            return True
+    return False
 
 
 def map_ctrl_code(code: int) -> bytes | None:
@@ -974,11 +1028,13 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
     if not kernel32.SetConsoleMode(h_stdout, new_out_mode):
         kernel32.SetConsoleMode(h_stdout, orig_out_mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING)
 
+    is_resume_session = has_resume_flag(cmd[1:])
+    is_resume_only = is_resume_session and not has_prompt_flag(cmd[1:])
     try:
-        grace_default = "8.0" if has_resume_flag(cmd[1:]) else "3.0"
+        grace_default = "8.0" if is_resume_session else "3.0"
         startup_grace = max(0.0, float(os.environ.get("AGYP_STARTUP_GRACE_SEC", grace_default)))
     except ValueError:
-        startup_grace = 8.0 if has_resume_flag(cmd[1:]) else 3.0
+        startup_grace = 8.0 if is_resume_session else 3.0
 
     stop_input = threading.Event()
     stop_output_display = threading.Event()
@@ -989,11 +1045,19 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
     debug_log = PROFILE_DIR / "input_debug.log"
     state_lock = threading.Lock()
     tail_buf = bytearray()
+    baseline_buf = bytearray()
+    baseline_windows: set[str] = set()
     exit_tail_buf = bytearray()
     tail_dirty = False
+    quota_armed = not is_resume_only
     abort_deadline: float | None = None
     tui_exit_deadline: float | None = None
     tui_exited = False
+
+    def flush_baseline_locked() -> None:
+        if baseline_buf:
+            record_quota_windows(clean_ansi(bytes(baseline_buf)), baseline_windows)
+            baseline_buf.clear()
 
     def output_pump() -> None:
         nonlocal tail_dirty, tui_exit_deadline
@@ -1019,14 +1083,22 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
                         ):
                             if tui_exit_deadline is None:
                                 tui_exit_deadline = now_out + 1.2
-                    if enable_quota_watch and (now_out - start_time) >= startup_grace:
-                        tail_buf.extend(chunk)
-                        if len(tail_buf) > 8192:
-                            del tail_buf[:-8192]
-                        tail_dirty = True
+                    if enable_quota_watch:
+                        if not quota_armed or (now_out - start_time) < startup_grace:
+                            if is_resume_session:
+                                baseline_buf.extend(chunk)
+                                if len(baseline_buf) > 16384:
+                                    record_quota_windows(clean_ansi(bytes(baseline_buf)), baseline_windows)
+                                    del baseline_buf[:-2048]
+                        else:
+                            flush_baseline_locked()
+                            tail_buf.extend(chunk)
+                            if len(tail_buf) > 8192:
+                                del tail_buf[:-8192]
+                            tail_dirty = True
 
     def input_pump() -> None:
-        nonlocal abort_deadline
+        nonlocal abort_deadline, quota_armed, tail_dirty
         ibuf = (ctypes.c_char * 1024)()
         n_read = wintypes.DWORD(0)
         last_ctrl_c = 0.0
@@ -1044,6 +1116,7 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
             if not esc_buf and b"\x03" not in raw and b"\x1b" not in raw:
                 forward_chunk = raw
                 presses = 0
+                entered = b"\r" in raw or b"\n" in raw
             else:
                 combined = esc_buf + raw
                 tail_m = INCOMPLETE_CSI_TAIL_RE.search(combined)
@@ -1053,7 +1126,16 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
                 else:
                     parse_chunk = combined
                     esc_buf = b""
+                entered = has_enter_key(parse_chunk)
                 forward_chunk, presses = normalize_vt_input(parse_chunk)
+
+            if is_resume_session and entered:
+                with state_lock:
+                    if not quota_armed:
+                        flush_baseline_locked()
+                        quota_armed = True
+                    tail_buf.clear()
+                    tail_dirty = False
 
             if debug_input:
                 try:
@@ -1112,13 +1194,22 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
                 break
             if enable_quota_watch and (now - start_time) >= startup_grace and (now - last_quota_scan) >= 0.25:
                 snapshot = None
+                baseline_snap: set[str] | None = None
                 with state_lock:
-                    if tail_dirty:
+                    if quota_armed and tail_dirty:
+                        flush_baseline_locked()
                         snapshot = bytes(tail_buf)
+                        baseline_snap = set(baseline_windows) if is_resume_session else set()
                         tail_dirty = False
                 if snapshot is not None:
                     last_quota_scan = now
-                    if QUOTA_PATTERN.search(clean_ansi(snapshot)):
+                    cleaned_snap = clean_ansi(snapshot)
+                    matched = (
+                        has_new_quota_match(cleaned_snap, baseline_snap)
+                        if baseline_snap
+                        else bool(QUOTA_PATTERN.search(cleaned_snap))
+                    )
+                    if matched:
                         quota_hit_event.set()
                         stop_output_display.set()
                         break
@@ -1211,7 +1302,7 @@ def run_with_auto_relay(start_role: str, initial_args: list[str]) -> None:
         next_role = next_executor_after(current_role)
         print(f"[agyp] 检测到 {current_role} 配额受限，自动切换至 {next_role} 并注入续跑指令...", file=sys.stderr, flush=True)
         current_role = next_role
-        current_args = [DEFAULT_RELAY_PROMPT]
+        current_args = ["-i", DEFAULT_RELAY_PROMPT]
         time.sleep(1.0)
 
 
@@ -1494,7 +1585,7 @@ def main() -> None:
         elif mode in ("exec", "auto"):
             run_with_auto_relay(next_executor_after(read_state()), rest)
         elif mode == "relay":
-            run_with_auto_relay(next_executor_after(read_state()), [DEFAULT_RELAY_PROMPT, *rest])
+            run_with_auto_relay(next_executor_after(read_state()), build_relay_args(rest))
         elif mode.startswith("exec"):
             run_with_auto_relay(mode, rest)
         elif mode == "keepalive":
