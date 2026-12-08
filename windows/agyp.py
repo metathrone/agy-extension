@@ -741,7 +741,7 @@ def create_kill_on_close_job():
     return h_job
 
 
-KITTY_CSI_U_RE = re.compile(rb"\x1b\[(\d+(?::\d*)*);(\d+)(?::(\d+))?u")
+KITTY_CSI_U_RE = re.compile(rb"\x1b\[(\d+(?::\d*)*)(?:;(\d+)(?::(\d+))?)?u")
 MODIFY_OTHER_KEYS_RE = re.compile(rb"\x1b\[27;(\d+);(\d+)~")
 WIN32_INPUT_RE = re.compile(rb"\x1b\[(\d*);(\d*);(\d*);(\d*);(\d*);(\d*)_")
 INCOMPLETE_CSI_TAIL_RE = re.compile(rb"\x1b\[[0-9:;?]*$")
@@ -771,7 +771,7 @@ def normalize_vt_input(data: bytes) -> tuple[bytes, int]:
         codes = [int(x) for x in m.group(1).split(b":") if x]
         if not codes:
             return m.group(0)
-        mod = int(m.group(2))
+        mod = int(m.group(2)) if m.group(2) else 1
         event_type = int(m.group(3)) if m.group(3) else 1
         mask = (mod - 1) & 0x3F
         if event_type == 3:
@@ -806,6 +806,8 @@ def normalize_vt_input(data: bytes) -> tuple[bytes, int]:
                 return (b"\x1b" + ctrl_byte) if mask == 6 else ctrl_byte
         elif mask == 1 and keycode == 9:
             return b"\x1b[Z"
+        elif mask == 0 and keycode == 27:
+            return b"\x1b"
         return m.group(0)
 
     def repl_win32(m: re.Match[bytes]) -> bytes:
@@ -829,6 +831,8 @@ def normalize_vt_input(data: bytes) -> tuple[bytes, int]:
                 return unit * rc
         elif has_shift and not has_ctrl and not has_alt and vk == 9:
             return (b"\x1b[Z" * rc) if kd == 1 else b""
+        elif not has_ctrl and not has_alt and not has_shift and (vk == 27 or uc == 27):
+            return (b"\x1b" * rc) if kd == 1 else b""
         return m.group(0)
 
     out = KITTY_CSI_U_RE.sub(repl_kitty, data)
