@@ -1444,6 +1444,9 @@ def run_usage(args: list[str]) -> None:
     target = resolve_agy_target()
     prev_role = read_state() or ""
     results: list[dict] = []
+    child_env = os.environ.copy()
+    child_env["AGYUD_FROM_AGYP"] = "1"
+    child_env["AGYUD_SKIP_PATCH"] = "1"
 
     try:
         for idx, f in enumerate(profiles, 1):
@@ -1456,6 +1459,7 @@ def run_usage(args: list[str]) -> None:
                 proc = subprocess.run(
                     build_launch_cmd(target, ["usage", "--json"]),
                     capture_output=True,
+                    env=child_env,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
