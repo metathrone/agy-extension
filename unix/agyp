@@ -56,14 +56,20 @@ KITTY_CSI_U_RE = re.compile(rb"\x1b\[(\d+(?::\d*)*);(\d+)(?::(\d+))?u")
 MODIFY_OTHER_KEYS_RE = re.compile(rb"\x1b\[27;(\d+);(\d+)~")
 INCOMPLETE_CSI_TAIL_RE = re.compile(rb"\x1b(?:\[[0-9:;?]*)?$")
 
-# 强制结束 TUI 子进程后复位终端私有模式（含 Kitty 键盘协议，防止 ^[[?5u 残留）
+# 强制结束 TUI 子进程后复位终端私有模式（含 Kitty 键盘协议、滚动区与残留底部 UI，防止 ^[[?5u / 滚动锁定 / 残留输出）
 TTY_RESET = (
     b"\x1b[?1049l"
+    b"\x1b[r"
+    b"\x1b[?7h"
+    b"\x1b[?2026l"
     b"\x1b[?25h"
-    b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"
+    b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l"
     b"\x1b[?2004l"
+    b"\x1b[>4m"
     b"\x1b[<u"
+    b"\x1b[0 q"
     b"\x1b[0m"
+    b"\r\x1b[J"
     b"\r\n"
 )
 

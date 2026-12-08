@@ -56,11 +56,18 @@ ANSI_OTHER_RE = re.compile(
 
 TTY_RESET = (
     b"\x1b[?1049l"
+    b"\x1b[r"
+    b"\x1b[?7h"
+    b"\x1b[?2026l"
     b"\x1b[?25h"
-    b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l"
+    b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l"
     b"\x1b[?2004l"
+    b"\x1b[?9001l"
+    b"\x1b[>4m"
     b"\x1b[<u"
+    b"\x1b[0 q"
     b"\x1b[0m"
+    b"\r\x1b[J"
     b"\r\n"
 )
 
@@ -967,6 +974,12 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
     if not kernel32.SetConsoleMode(h_stdout, new_out_mode):
         kernel32.SetConsoleMode(h_stdout, orig_out_mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING)
 
+    try:
+        grace_default = "8.0" if has_resume_flag(cmd[1:]) else "3.0"
+        startup_grace = max(0.0, float(os.environ.get("AGYP_STARTUP_GRACE_SEC", grace_default)))
+    except ValueError:
+        startup_grace = 8.0 if has_resume_flag(cmd[1:]) else 3.0
+
     stop_input = threading.Event()
     stop_output_display = threading.Event()
     quota_hit_event = threading.Event()
@@ -974,12 +987,16 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
     start_time = time.monotonic()
     debug_input = os.environ.get("AGYP_DEBUG_INPUT", "").strip() == "1"
     debug_log = PROFILE_DIR / "input_debug.log"
-    tail_lock = threading.Lock()
+    state_lock = threading.Lock()
     tail_buf = bytearray()
+    exit_tail_buf = bytearray()
     tail_dirty = False
+    abort_deadline: float | None = None
+    tui_exit_deadline: float | None = None
+    tui_exited = False
 
     def output_pump() -> None:
-        nonlocal tail_dirty
+        nonlocal tail_dirty, tui_exit_deadline
         buf = (ctypes.c_char * 16384)()
         n_read = wintypes.DWORD(0)
         while True:
@@ -989,13 +1006,27 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
             chunk = bytes(buf[: n_read.value])
             if not stop_output_display.is_set():
                 write_handle_all(h_stdout, chunk)
-                with tail_lock:
-                    tail_buf.extend(chunk)
-                    if len(tail_buf) > 8192:
-                        del tail_buf[:-8192]
-                    tail_dirty = True
+                now_out = time.monotonic()
+                with state_lock:
+                    if (now_out - start_time) >= 0.5:
+                        exit_tail_buf.extend(chunk)
+                        if len(exit_tail_buf) > 512:
+                            del exit_tail_buf[:-512]
+                        if b"\x1b[>4m\x1b[<1u" in exit_tail_buf and (
+                            b"\x1b[0 q" in exit_tail_buf
+                            or b"Resume with -c" in exit_tail_buf
+                            or b"Caught panic:" in exit_tail_buf
+                        ):
+                            if tui_exit_deadline is None:
+                                tui_exit_deadline = now_out + 1.2
+                    if enable_quota_watch and (now_out - start_time) >= startup_grace:
+                        tail_buf.extend(chunk)
+                        if len(tail_buf) > 8192:
+                            del tail_buf[:-8192]
+                        tail_dirty = True
 
     def input_pump() -> None:
+        nonlocal abort_deadline
         ibuf = (ctypes.c_char * 1024)()
         n_read = wintypes.DWORD(0)
         last_ctrl_c = 0.0
@@ -1033,13 +1064,20 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
 
             if presses > 0:
                 now = time.monotonic()
-                if presses >= 2 or (now - last_ctrl_c) <= 1.5:
+                force_now = False
+                with state_lock:
+                    if abort_deadline is not None:
+                        if (now - last_ctrl_c) >= 0.15:
+                            force_now = True
+                    elif presses >= 2 or (now - last_ctrl_c) <= 3.0:
+                        abort_deadline = now + 1.5
+                    last_ctrl_c = now
+                if force_now:
                     if forward_chunk:
                         write_handle_all(pty_in_write, forward_chunk)
                     user_abort_event.set()
                     stop_output_display.set()
                     break
-                last_ctrl_c = now
 
             if forward_chunk and not write_handle_all(pty_in_write, forward_chunk):
                 break
@@ -1051,17 +1089,30 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
 
     last_size = (cols, rows)
     last_quota_scan = 0.0
+    child_exited = False
     try:
         while True:
             wait_res = kernel32.WaitForSingleObject(pi.hProcess, 50)
             if wait_res == WAIT_OBJECT_0:
+                child_exited = True
                 break
             if user_abort_event.is_set():
                 break
             now = time.monotonic()
-            if enable_quota_watch and (now - start_time) >= 3.0 and (now - last_quota_scan) >= 0.25:
+            with state_lock:
+                cur_abort_dl = abort_deadline
+                cur_tui_dl = tui_exit_deadline
+            if cur_abort_dl is not None and now >= cur_abort_dl:
+                user_abort_event.set()
+                stop_output_display.set()
+                break
+            if cur_tui_dl is not None and now >= cur_tui_dl:
+                tui_exited = True
+                stop_output_display.set()
+                break
+            if enable_quota_watch and (now - start_time) >= startup_grace and (now - last_quota_scan) >= 0.25:
                 snapshot = None
-                with tail_lock:
+                with state_lock:
                     if tail_dirty:
                         snapshot = bytes(tail_buf)
                         tail_dirty = False
@@ -1083,19 +1134,31 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
             in_thread.join(timeout=0.05)
 
         safe_close_handle(pty_in_write)
-        kernel32.ClosePseudoConsole(h_pc)
 
-        wait_ms = 2000 if quota_hit_event.is_set() else (1500 if user_abort_event.is_set() else 500)
-        if kernel32.WaitForSingleObject(pi.hProcess, wait_ms) == WAIT_TIMEOUT:
+        if child_exited and not (quota_hit_event.is_set() or user_abort_event.is_set() or tui_exited):
+            # Allow child's trailing exit output to flush to stdout before silencing ConPTY's ClosePseudoConsole screen clear.
+            time.sleep(0.05)
+            stop_output_display.set()
+            kernel32.ClosePseudoConsole(h_pc)
             if h_job:
-                kernel32.TerminateJobObject(h_job, 1)
-            kernel32.WaitForSingleObject(pi.hProcess, 2000)
-        elif h_job:
-            kernel32.TerminateJobObject(h_job, 0)
+                kernel32.TerminateJobObject(h_job, 0)
+        else:
+            stop_output_display.set()
+            kernel32.ClosePseudoConsole(h_pc)
+            wait_ms = 2000 if quota_hit_event.is_set() else (600 if tui_exited else 1500)
+            if kernel32.WaitForSingleObject(pi.hProcess, wait_ms) == WAIT_TIMEOUT:
+                if h_job:
+                    kernel32.TerminateJobObject(h_job, 1)
+                kernel32.WaitForSingleObject(pi.hProcess, 2000)
+            elif h_job:
+                kernel32.TerminateJobObject(h_job, 0)
 
         out_thread.join(timeout=1.5)
         for h in (pty_out_read, pi.hThread, pi.hProcess, h_job):
             safe_close_handle(h)
+
+        # Always emit TTY_RESET while VT processing is still enabled so scroll margins/modes/trailing inline UI never stick.
+        write_handle_all(h_stdout, TTY_RESET)
 
         kernel32.SetConsoleMode(h_stdin, orig_in_mode.value)
         kernel32.SetConsoleMode(h_stdout, orig_out_mode.value)
@@ -1103,9 +1166,6 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
             kernel32.SetConsoleCP(orig_in_cp)
         if orig_out_cp:
             kernel32.SetConsoleOutputCP(orig_out_cp)
-
-        if quota_hit_event.is_set() or user_abort_event.is_set():
-            write_handle_all(h_stdout, TTY_RESET)
 
     return quota_hit_event.is_set(), time.monotonic() - start_time
 
