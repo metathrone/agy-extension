@@ -35,9 +35,13 @@ DEFAULT_RELAY_PROMPT = (
 
 QUOTA_PATTERN = re.compile(
     r"(Individual quota reached|"
+    r"5-hour\s+(?:third-party\s+)?usage\s+limit\s+reached|"
+    r"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED|"
+    r"MODEL_QUOTA_EXHAUSTED|"
     r"Resource has been exhausted|"
     r"RESOURCE_EXHAUSTED|"
     r"quota exceeded|"
+    r"exhausted your capacity|"
     r"HTTP[/ ]+429\b|"
     r"status(?:\s*code)?[:=\s]+429\b|"
     r"error(?:\s*code)?[:=\s]+429\b|"
@@ -628,7 +632,11 @@ def has_model_flag(args: list[str]) -> bool:
 
 
 def has_resume_flag(args: list[str]) -> bool:
-    return any(arg in ("-c", "--continue", "-r", "--resume") or arg.startswith("--resume=") for arg in args)
+    return any(
+        arg in ("-c", "--continue", "-r", "--resume", "--conversation")
+        or arg.startswith(("--resume=", "--conversation="))
+        for arg in args
+    )
 
 
 def has_prompt_flag(args: list[str]) -> bool:
