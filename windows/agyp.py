@@ -767,6 +767,17 @@ MODIFY_OTHER_KEYS_RE = re.compile(rb"\x1b\[27;(\d+);(\d+)~")
 WIN32_INPUT_RE = re.compile(rb"\x1b\[(\d*);(\d*);(\d*);(\d*);(\d*);(\d*)_")
 INCOMPLETE_CSI_TAIL_RE = re.compile(rb"\x1b\[[0-9:;?=>]*$")
 WIN32_ESC_PRESS = b"\x1b[27;1;27;1;0;1_\x1b[27;1;27;0;0;1_"
+
+
+def _supports_win32_conpty_input() -> bool:
+    # Windows 10 inbox conhost.exe (build < 22000) drops win32-input-mode sequences on ConPTY stdin.
+    try:
+        return sys.getwindowsversion().build >= 22000
+    except Exception:
+        return False
+
+
+CONPTY_ESC_BYTES = WIN32_ESC_PRESS if _supports_win32_conpty_input() else b"\x1b"
 TRAILING_ESC_RE = re.compile(rb"\x1b+$")
 UNCLOSED_ST_ESC_TAIL_RE = re.compile(rb"\x1b[\]P_^X][^\x07\x1b]*\x1b$")
 ENTER_WIN32_RE = re.compile(rb"\x1b\[13;\d*;\d*;(\d+);(\d*);(\d*)_")
@@ -854,8 +865,8 @@ def normalize_vt_input(data: bytes) -> tuple[bytes, int]:
             return b"\x1b[Z"
         elif mask == 0:
             if codes[0] == 27:
-                # ConPTY stops flushing lone 0x1B after win32-input sequences; emit explicit Win32 VK_ESCAPE press.
-                return WIN32_ESC_PRESS
+                # On Windows 11+ ConPTY, emit explicit Win32 VK_ESCAPE press; on Windows 10 conhost.exe, emit raw 0x1B.
+                return CONPTY_ESC_BYTES
             plain = {13: b"\r", 9: b"\t", 127: b"\x7f"}.get(codes[0])
             if plain is not None:
                 return plain
@@ -875,7 +886,7 @@ def normalize_vt_input(data: bytes) -> tuple[bytes, int]:
         elif mask == 1 and keycode == 9:
             return b"\x1b[Z"
         elif mask == 0 and keycode == 27:
-            return WIN32_ESC_PRESS
+            return CONPTY_ESC_BYTES
         return m.group(0)
 
     def repl_win32(m: re.Match[bytes]) -> bytes:
@@ -901,14 +912,14 @@ def normalize_vt_input(data: bytes) -> tuple[bytes, int]:
             return (b"\x1b[Z" * rc) if kd != 0 else b""
         elif not has_ctrl and not has_alt and not has_shift and vk == 27:
             # Match vk == 27 only; vk == 0, uc == 27 is a synthesized VT escape prefix (e.g. arrows/CSI replies).
-            return (WIN32_ESC_PRESS * rc) if kd != 0 else b""
+            return (CONPTY_ESC_BYTES * rc) if kd != 0 else b""
         return m.group(0)
 
     out = KITTY_CSI_U_RE.sub(repl_kitty, data)
     out = MODIFY_OTHER_KEYS_RE.sub(repl_mok, out)
     out = WIN32_INPUT_RE.sub(repl_win32, out)
     if out.endswith(b"\x1b") and not UNCLOSED_ST_ESC_TAIL_RE.search(out):
-        out = TRAILING_ESC_RE.sub(lambda m: WIN32_ESC_PRESS * len(m.group(0)), out)
+        out = TRAILING_ESC_RE.sub(lambda m: CONPTY_ESC_BYTES * len(m.group(0)), out)
     return out, presses
 
 
