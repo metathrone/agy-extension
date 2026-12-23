@@ -5,6 +5,7 @@ import base64
 import ctypes
 from ctypes import wintypes
 from datetime import datetime, timezone
+import itertools
 import json
 import msvcrt
 import os
@@ -14,6 +15,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -26,6 +28,7 @@ PROFILE_DIR = REAL_HOME / ".gemini" / "profiles"
 STATE_FILE = PROFILE_DIR / ".current_role"
 LOCK_FILE = PROFILE_DIR / ".agyp.lock"
 PLANS_DIR = REAL_HOME / "gemini" / "plans"
+AGY_LOG_DIR = REAL_HOME / ".gemini" / "antigravity-cli" / "log"
 CRED_TARGET = os.environ.get("AGYP_CRED_TARGET", "gemini:antigravity")
 
 DEFAULT_RELAY_PROMPT = (
@@ -48,6 +51,29 @@ QUOTA_PATTERN = re.compile(
     r"\b429\s+Too\s+Many\s+Requests\b)",
     re.IGNORECASE,
 )
+
+GLOG_HEADER_RE = re.compile(
+    r"^([IWEF])\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+([^\s\]]+):\d+\]\s*(.*)$"
+)
+LOG_QUOTA_PATTERN = re.compile(
+    r"(transport error\s*\(\s*ResourceExhausted\b|"
+    r"Individual quota reached|"
+    r"5-hour\s+(?:third-party\s+)?usage\s+limit\s+reached|"
+    r"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED|"
+    r"MODEL_QUOTA_EXHAUSTED|"
+    r"Resource has been exhausted|"
+    r"RESOURCE_EXHAUSTED|"
+    r"quota exceeded|"
+    r"exhausted your capacity|"
+    r"HTTP[/ ]+429\b|"
+    r"status(?:\s*code)?[:=\s]+429\b|"
+    r"error(?:\s*code)?[:=\s]+429\b|"
+    r"\(code\s+429\)|"
+    r"\b429\s+Too\s+Many\s+Requests\b)",
+    re.IGNORECASE,
+)
+_LOG_FILE_SUPPORT_CACHE: dict[str, bool] = {}
+_LOG_SEQ = itertools.count(1)
 
 ANSI_SGR_RE = re.compile(rb"\x1b\[[0-9;?]*m")
 ANSI_OTHER_RE = re.compile(
@@ -653,6 +679,181 @@ def build_relay_args(extra_args: list[str]) -> list[str]:
     return ["-i", DEFAULT_RELAY_PROMPT, *extra_args]
 
 
+def extract_log_file_arg(args: list[str]) -> str | None:
+    for idx, arg in enumerate(args):
+        if arg == "--log-file" and idx + 1 < len(args):
+            return args[idx + 1]
+        if arg.startswith("--log-file="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def supports_log_file(target: Path) -> bool:
+    key = str(target)
+    cached = _LOG_FILE_SUPPORT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    env = os.environ.copy()
+    env["AGYUD_FROM_AGYP"] = "1"
+    env["AGYUD_SKIP_PATCH"] = "1"
+    try:
+        res = subprocess.run(
+            build_launch_cmd(target, ["--help"]),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=10,
+        )
+        supported = "--log-file" in ((res.stdout or "") + (res.stderr or ""))
+    except Exception:
+        supported = False
+    _LOG_FILE_SUPPORT_CACHE[key] = supported
+    return supported
+
+
+class LogQuotaWatcher:
+    """Tail per-session agy glog output to detect real runtime quota errors."""
+
+    def __init__(
+        self,
+        path: Path,
+        initial_offset: int = 0,
+        delete_on_close: bool = False,
+        delete_if_empty: bool = False,
+    ) -> None:
+        self.path = path
+        self._initial_offset = max(0, initial_offset)
+        self.offset = self._initial_offset
+        self.delete_on_close = delete_on_close
+        self.delete_if_empty = delete_if_empty
+        self.seen_output = False
+        self._fd: int | None = None
+        self._partial = b""
+        self._level = ""
+        self._source = ""
+
+    def _ensure_open(self) -> bool:
+        if self._fd is not None:
+            return True
+        try:
+            self._fd = os.open(str(self.path), os.O_RDONLY)
+        except OSError:
+            return False
+        if self.offset > 0:
+            try:
+                cur_size = os.fstat(self._fd).st_size
+                if cur_size < self.offset:
+                    self.offset = 0
+                os.lseek(self._fd, self.offset, os.SEEK_SET)
+            except OSError:
+                self.offset = 0
+        return True
+
+    def _check_line(self, raw_line: bytes) -> bool:
+        text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+        if not text:
+            return False
+        m = GLOG_HEADER_RE.match(text)
+        if m:
+            self._level = m.group(1)
+            self._source = os.path.basename(m.group(2))
+            body = m.group(3)
+        else:
+            body = text
+
+        if self._level not in ("E", "F"):
+            return False
+        if self._source in ("input_loop.go", "telemetry.go", "client.go"):
+            return False
+        if "play.googleapis.com" in body or "recordTrajectoryAnalytics" in body:
+            return False
+        return bool(LOG_QUOTA_PATTERN.search(body))
+
+    def poll(self, flush_partial: bool = False) -> bool:
+        if not self._ensure_open():
+            return False
+        assert self._fd is not None
+        try:
+            st = os.fstat(self._fd)
+            if st.st_size < self.offset:
+                self.offset = 0
+                self._partial = b""
+                os.lseek(self._fd, 0, os.SEEK_SET)
+        except OSError:
+            pass
+
+        while True:
+            try:
+                chunk = os.read(self._fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            self.offset += len(chunk)
+            if self.offset > self._initial_offset:
+                self.seen_output = True
+            data = self._partial + chunk
+            lines = data.split(b"\n")
+            self._partial = lines.pop()
+            for raw_line in lines:
+                if self._check_line(raw_line):
+                    return True
+
+        if flush_partial and self._partial:
+            raw_line = self._partial
+            self._partial = b""
+            if self._check_line(raw_line):
+                return True
+        return False
+
+    def close(self) -> None:
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+        try:
+            if self.delete_on_close:
+                self.path.unlink(missing_ok=True)
+            elif self.delete_if_empty and self.path.exists() and self.path.stat().st_size == 0:
+                self.path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def prepare_session_log_watcher(target: Path, role_args: list[str]) -> tuple[list[str], LogQuotaWatcher | None]:
+    if os.environ.get("AGYP_DISABLE_LOG_WATCH") == "1":
+        return role_args, None
+
+    user_log = extract_log_file_arg(role_args)
+    if user_log:
+        log_path = Path(user_log)
+        try:
+            initial_offset = log_path.stat().st_size if log_path.is_file() else 0
+        except OSError:
+            initial_offset = 0
+        return role_args, LogQuotaWatcher(log_path, initial_offset=initial_offset)
+
+    if not supports_log_file(target):
+        return role_args, None
+
+    if AGY_LOG_DIR.is_dir():
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        seq = next(_LOG_SEQ)
+        log_path = AGY_LOG_DIR / f"cli-agyp-{ts}-{os.getpid()}-{seq}.log"
+        watcher = LogQuotaWatcher(log_path, initial_offset=0, delete_on_close=False, delete_if_empty=True)
+    else:
+        fd, tmp_name = tempfile.mkstemp(prefix="agyp-session-", suffix=".log")
+        os.close(fd)
+        log_path = Path(tmp_name)
+        watcher = LogQuotaWatcher(log_path, initial_offset=0, delete_on_close=True)
+
+    return ["--log-file", str(log_path), *role_args], watcher
+
+
 def ensure_local_proxy_env() -> None:
     """Auto-detect local Clash/Sparkle/mihomo proxy if shell lacks proxy env vars."""
     if os.environ.get("AGY_DISABLE_AUTO_PROXY") == "1":
@@ -935,13 +1136,16 @@ def run_conpty_session(
     cmd: list[str],
     skip_child_patch: bool = False,
     enable_quota_watch: bool = True,
+    log_watcher: LogQuotaWatcher | None = None,
 ) -> tuple[bool, float]:
     prev_skip = os.environ.get("AGYUD_SKIP_PATCH")
     if skip_child_patch:
         os.environ["AGYUD_SKIP_PATCH"] = "1"
     try:
-        return _run_conpty_session_impl(cmd, enable_quota_watch=enable_quota_watch)
+        return _run_conpty_session_impl(cmd, enable_quota_watch=enable_quota_watch, log_watcher=log_watcher)
     finally:
+        if log_watcher is not None:
+            log_watcher.close()
         if skip_child_patch:
             if prev_skip is None:
                 os.environ.pop("AGYUD_SKIP_PATCH", None)
@@ -949,7 +1153,11 @@ def run_conpty_session(
                 os.environ["AGYUD_SKIP_PATCH"] = prev_skip
 
 
-def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) -> tuple[bool, float]:
+def _run_conpty_session_impl(
+    cmd: list[str],
+    enable_quota_watch: bool = True,
+    log_watcher: LogQuotaWatcher | None = None,
+) -> tuple[bool, float]:
     h_stdin = kernel32.GetStdHandle(STD_INPUT_HANDLE)
     h_stdout = kernel32.GetStdHandle(STD_OUTPUT_HANDLE)
     orig_in_mode = wintypes.DWORD(0)
@@ -966,7 +1174,8 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
             subprocess.run(cmd)
         except KeyboardInterrupt:
             pass
-        return False, time.monotonic() - start
+        quota_hit = bool(enable_quota_watch and log_watcher is not None and log_watcher.poll(flush_partial=True))
+        return quota_hit, time.monotonic() - start
 
     orig_in_cp = kernel32.GetConsoleCP()
     orig_out_cp = kernel32.GetConsoleOutputCP()
@@ -1102,7 +1311,10 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
                         ):
                             if tui_exit_deadline is None:
                                 tui_exit_deadline = now_out + 1.2
-                    if enable_quota_watch:
+                    use_pty_fallback = enable_quota_watch and not (
+                        log_watcher is not None and log_watcher.seen_output
+                    )
+                    if use_pty_fallback:
                         if not quota_armed or (now_out - start_time) < startup_grace:
                             if is_resume_session:
                                 baseline_buf.extend(chunk)
@@ -1115,6 +1327,9 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
                             if len(tail_buf) > 8192:
                                 del tail_buf[:-8192]
                             tail_dirty = True
+                    elif log_watcher is not None and log_watcher.seen_output and tail_buf:
+                        tail_buf.clear()
+                        tail_dirty = False
 
     def input_pump() -> None:
         nonlocal abort_deadline, quota_armed, tail_dirty
@@ -1211,27 +1426,34 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
                 tui_exited = True
                 stop_output_display.set()
                 break
-            if enable_quota_watch and (now - start_time) >= startup_grace and (now - last_quota_scan) >= 0.25:
-                snapshot = None
-                baseline_snap: set[str] | None = None
-                with state_lock:
-                    if quota_armed and tail_dirty:
-                        flush_baseline_locked()
-                        snapshot = bytes(tail_buf)
-                        baseline_snap = set(baseline_windows) if is_resume_session else set()
-                        tail_dirty = False
-                if snapshot is not None:
-                    last_quota_scan = now
-                    cleaned_snap = clean_ansi(snapshot)
-                    matched = (
-                        has_new_quota_match(cleaned_snap, baseline_snap)
-                        if baseline_snap
-                        else bool(QUOTA_PATTERN.search(cleaned_snap))
-                    )
-                    if matched:
-                        quota_hit_event.set()
-                        stop_output_display.set()
-                        break
+            if enable_quota_watch and (now - last_quota_scan) >= 0.25:
+                last_quota_scan = now
+                if log_watcher is not None and log_watcher.poll():
+                    quota_hit_event.set()
+                    stop_output_display.set()
+                    break
+                if (now - start_time) >= startup_grace and not (
+                    log_watcher is not None and log_watcher.seen_output
+                ):
+                    snapshot = None
+                    baseline_snap: set[str] | None = None
+                    with state_lock:
+                        if quota_armed and tail_dirty:
+                            flush_baseline_locked()
+                            snapshot = bytes(tail_buf)
+                            baseline_snap = set(baseline_windows) if is_resume_session else set()
+                            tail_dirty = False
+                    if snapshot is not None:
+                        cleaned_snap = clean_ansi(snapshot)
+                        matched = (
+                            has_new_quota_match(cleaned_snap, baseline_snap)
+                            if baseline_snap
+                            else bool(QUOTA_PATTERN.search(cleaned_snap))
+                        )
+                        if matched:
+                            quota_hit_event.set()
+                            stop_output_display.set()
+                            break
             cur_size = get_console_size(h_stdout)
             if cur_size != last_size:
                 kernel32.ResizePseudoConsole(h_pc, pack_coord(cur_size[0], cur_size[1]))
@@ -1277,6 +1499,16 @@ def _run_conpty_session_impl(cmd: list[str], enable_quota_watch: bool = True) ->
         if orig_out_cp:
             kernel32.SetConsoleOutputCP(orig_out_cp)
 
+        if log_watcher is not None:
+            if (
+                enable_quota_watch
+                and not quota_hit_event.is_set()
+                and not user_abort_event.is_set()
+                and not tui_exited
+            ):
+                if log_watcher.poll(flush_partial=True):
+                    quota_hit_event.set()
+
     return quota_hit_event.is_set(), time.monotonic() - start_time
 
 
@@ -1302,9 +1534,14 @@ def run_with_auto_relay(start_role: str, initial_args: list[str]) -> None:
         role_args = list(current_args)
         if exec_model and not has_model_flag(role_args):
             role_args = ["--model", exec_model, *role_args]
+        role_args, log_watcher = prepare_session_log_watcher(target, role_args)
         cmd = build_launch_cmd(target, role_args)
 
-        quota_hit, elapsed = run_conpty_session(cmd, skip_child_patch=skip_child_patch)
+        quota_hit, elapsed = run_conpty_session(
+            cmd,
+            skip_child_patch=skip_child_patch,
+            log_watcher=log_watcher,
+        )
         sync_back_token(current_role)
 
         if not quota_hit:
