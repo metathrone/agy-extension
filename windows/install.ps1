@@ -595,6 +595,20 @@ def has_model_flag(args: list[str]) -> bool:
     return any(arg in ("-m", "--model") or arg.startswith("--model=") for arg in args)
 
 
+def has_prompt_flag(args: list[str]) -> bool:
+    return any(
+        arg in ("-p", "--print", "--prompt", "-i", "--prompt-interactive")
+        or arg.startswith(("--print=", "--prompt=", "--prompt-interactive="))
+        for arg in args
+    )
+
+
+def build_relay_args(extra_args: list[str]) -> list[str]:
+    if has_prompt_flag(extra_args):
+        return list(extra_args)
+    return ["-i", DEFAULT_RELAY_PROMPT, *extra_args]
+
+
 def get_console_size(h_stdout) -> tuple[int, int]:
     csbi = CONSOLE_SCREEN_BUFFER_INFO()
     if kernel32.GetConsoleScreenBufferInfo(h_stdout, ctypes.byref(csbi)):
@@ -1014,7 +1028,7 @@ def run_with_auto_relay(start_role: str, initial_args: list[str]) -> None:
         next_role = next_executor_after(current_role)
         print(f"[agyp] 检测到 {current_role} 配额受限，自动切换至 {next_role} 并注入续跑指令...", file=sys.stderr, flush=True)
         current_role = next_role
-        current_args = [DEFAULT_RELAY_PROMPT]
+        current_args = ["-i", DEFAULT_RELAY_PROMPT]
         time.sleep(1.0)
 
 
@@ -1107,7 +1121,7 @@ def main() -> None:
         elif mode in ("exec", "auto"):
             run_with_auto_relay(next_executor_after(read_state()), rest)
         elif mode == "relay":
-            run_with_auto_relay(next_executor_after(read_state()), [DEFAULT_RELAY_PROMPT, *rest])
+            run_with_auto_relay(next_executor_after(read_state()), build_relay_args(rest))
         elif mode.startswith("exec"):
             run_with_auto_relay(mode, rest)
         elif mode == "keepalive":
