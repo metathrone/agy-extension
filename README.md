@@ -13,9 +13,9 @@ agy-extension/
 │   ├── agyp                                    # macOS 多账号 Keychain 快照、PTY 限额自动接力、保活与 `--pty-exec` 守护
 │   └── install.sh                              # macOS 一键安装脚本（软链接 agyud / agyp 至 ~/.local/bin）
 ├── windows/
-│   ├── agyud.ps1 / agyud.cmd                   # Windows 启动包装器（UTF-8 编码 + mtime 自动适配 + YOLO 透传）
-│   ├── agyp.ps1 / agyp.cmd                     # Windows 多账号快照切换、自动故障转移与保活
-│   └── install.ps1                             # Windows 一键安装脚本（生成 .cmd、写入 Profile 并注册定时保活任务）
+│   ├── agyud.ps1 / agyud.cmd                   # Windows 启动包装器（UTF-8 编码 + mtime 自动适配 + 自动代理探测 + YOLO 透传）
+│   ├── agyp.py / agyp.ps1 / agyp.cmd           # Windows 多账号 DPAPI 快照切换、ConPTY 限额接力、保活与配额查询
+│   └── install.ps1                             # Windows 安装脚本（直接从仓库部署脚本，配置 PATH / Profile / AGENTS.md / 定时任务）
 ├── launchd/
 │   └── com.local.agyp-keepalive.plist.example  # macOS 每 3 天定时刷新凭证模板
 └── templates/
@@ -37,15 +37,16 @@ cd agy-extension
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-### Windows 10 / 11 (PowerShell)
+### Windows 10 / 11 (PowerShell 5.1 / 7)
 ```powershell
 git clone https://github.com/metathrone/agy-extension.git
 cd agy-extension
 .\windows\install.ps1
 ```
-安装脚本会自动在 `%USERPROFILE%\.local\bin` 生成 `agyud.cmd` 与 `agyp.cmd`，将 `agyud` / `agyp` 函数写入 PowerShell Profile（避免 Windows Terminal 中按 `Ctrl+C` 触发批处理终止确认提示），并注册后台定时保活任务。
+安装脚本会直接从当前仓库部署 `windows/agyp.py`、`core/patch_agy.py` 至 `%USERPROFILE%\gemini\tools\`，部署 `agyud.ps1` / `agyp.ps1`（自动写入 UTF-8 BOM 以兼容 PowerShell 5.1）与 `agyud.cmd` / `agyp.cmd` 至 `%USERPROFILE%\.local\bin\`，确保用户 `PATH` 与 PowerShell Profile（`agyud` / `agyp` 函数）已配置，更新 `%USERPROFILE%\gemini\AGENTS.md` 接力规范，并注册每日定时保活任务 `AgypKeepalive`。
 
-> 两端均通过软链接或 Profile 函数挂载仓库目录，后续执行 `git pull` 更新代码后无需重新运行安装脚本即可直接生效。
+> - **macOS**：通过软链接挂载仓库目录，后续执行 `git pull` 更新代码后立即生效。
+> - **Windows**：部署脚本会复制文件至 `~\gemini\tools` 与 `~\.local\bin`，后续执行 `git pull` 后请重新运行一次 `.\windows\install.ps1` 完成同步。
 
 ---
 
@@ -53,12 +54,13 @@ cd agy-extension
 
 每次运行 `agyud` 时，脚本会通过 `~/.gemini/antigravity-cli/.last_patched_mtime` 进行秒级时间戳比对：未更新时零延迟直接启动；检测到官方客户端更新后自动调用 `core/patch_agy.py --ensure --soft` 完成并发加锁下的原子重签修补，随后携带 `--dangerously-skip-permissions` 透传所有参数启动 `agy`。
 
-### 新增防掉线与新窗口加固能力（macOS）
-- **新开终端自动探测本地代理**：在交互或非交互启动前，若当前环境尚未设置 `http_proxy` / `https_proxy` / `all_proxy`，会在 `50ms` 内自动探测本机活跃代理端口（依次检查 `127.0.0.1` 的 `7890` / `7897` / `6152` HTTP 混合端口及 `7891` / `1080` / `10808` SOCKS5 端口），自动注入代理并规范 `NO_PROXY=localhost,127.0.0.1,::1`（修复旧配置中 `NO_PROXY=socks5://...` 的写法异常），解决新开终端未手动执行 `proxy` 时 `/model` 模型列表为空与请求超时的问题（可通过 `AGY_PROXY_URL` 指定端口或 `AGY_DISABLE_AUTO_PROXY=1` 关闭）。
-- **交互退出防卡死与终端即时还原**：直接运行交互式 `agyud` 时会自动委托给无锁、不切换 Keychain 账号快照的 `agyp --pty-exec` 守护运行，在 `agy` 执行 `/exit` 退出或双击/三击 `Ctrl+C`（支持 `\x03`、Kitty CSI-u `\x1b[99;5u` 与 `modifyOtherKeys`）时：
-  - 识别 TUI 退出序列（`\x1b[>4m\x1b[<1u`）并在 `1.2s–1.5s` 优雅收尾窗口后强制终止卡死的后台 Language Server 线程，避免原生 `agy` 退出挂起 30s+；
-  - 优先关闭 PTY 并以 `termios.TCSANOW` + `TTY_RESET`（含 `\x1b[<u`）即时还原终端，防止 `tcsetattr(TCSADRAIN)` 阻塞或子进程 `?Es` 挂起导致键盘无响应 / `Ctrl+C` 失灵。
-- **Pre-PTY 升级重签与 `-c` 误切号防护**：`agyp` 统一在进入原始 PTY 之前先通过 `agyud --patch-only` 完成并发加锁检查与原子 `os.replace` 重签（避免升级耗时挤占启动期，也不再出现补丁期间无法 `Ctrl+C` 的问题）；同时对 `-c` / `--continue` / `--resume` 历史会话重绘自动启用 `8.0s` 限额静默保护窗。
+### 防掉线、限额监听与新窗口加固能力
+- **新开终端自动探测本地代理（双端）**：在启动前，若显式设置了 `AGY_PROXY_URL` 则优先使用；否则若环境尚未设置 `http_proxy` / `https_proxy` / `all_proxy`，会在 `50ms` 内自动探测本机活跃代理端口（依次检查 `127.0.0.1` 的 `7890` / `7897` / `6152` HTTP 混合端口及 `7891` / `1080` / `10808` SOCKS5 端口），自动注入代理并规范 `NO_PROXY=localhost,127.0.0.1,::1`（修复旧配置中 `NO_PROXY=socks5://...` 的写法异常），可通过 `AGY_DISABLE_AUTO_PROXY=1` 关闭。
+- **结构化运行日志限额检测（双端）**：`agyp` 在支持 `--log-file` 的 `agy` 版本上会为每个执行会话挂载独立 glog 监听器（优先识别 `E/F` 级真实限额错误，覆盖 5h 限制、企业/模型配额耗尽、`RESOURCE_EXHAUSTED` 与 `HTTP 429`），彻底隔离 `-c` / `-r` / `--conversation` 恢复历史会话时的 TUI 重绘与工具文本误触；可通过 `AGYP_DISABLE_LOG_WATCH=1` 关闭。
+- **交互退出防卡死与终端即时还原**：macOS 上直接运行交互式 `agyud` 时会自动委托给无锁、不切换 Keychain 账号快照的 `agyp --pty-exec` 守护运行；Windows 上 `agyp exec` 通过 ConPTY 守护运行（Windows 10 `build < 22000` 对 `Esc` 统一发送原始 `0x1B`，Windows 11+ 发送 `WIN32_ESC_PRESS`）。在 `agy` 执行 `/exit` 或双击/三击 `Ctrl+C` 时：
+  - 识别 TUI 退出序列（`\x1b[>4m\x1b[<1u`）并在 `1.2s–1.5s` 优雅收尾窗口后强制终止卡死的后台 Language Server 线程；
+  - 即时还原终端模式并输出 `TTY_RESET`（含 `\x1b[<u` 与滚动区复位），避免键盘无响应或底部界面残留。
+- **Pre-PTY 升级重签与 `-c` 误切号防护（双端）**：`agyp` 统一在进入原始 PTY / ConPTY 之前先通过 `agyud --patch-only` 完成并发加锁检查与原子替换重签；同时对 `-c` / `--continue` / `-r` / `--resume` / `--conversation` 历史会话重绘自动启用 `8.0s` 限额静默保护窗。
 - **上游改版优雅降级 (`--soft`)**：`core/patch_agy.py --ensure --soft` 使用文件锁与原子替换重签；即使未来 `agy` 上游二进制改版导致特征匹配失败，也会打印 `[WARN]` 并继续启动原客户端而非阻断运行。
 
 ### 1. 日常启动与参数透传
@@ -131,15 +133,15 @@ agyp save exec1     # 执行号池 #1
 #### 4. macOS 常用环境变量
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `AGY_BIN` | `agy` / `agyud` | 底层调用的 CLI 可执行文件名或绝对路径 |
-| `AGYP_PROFILE_DIR` | `~/.gemini/profiles` | 账号快照与锁文件目录（`0700`） |
-| `AGYP_PLANS_DIR` | `~/plans`（或 `~/gemini/plans`） | 自动接力读取计划文件的目录 |
-| `AGYP_RELAY_PROMPT` | 内置中文续跑指令 | 切号接力时自动注入的提示词 |
+| `AGY_BIN` | `agyud` | 底层调用的 CLI 可执行文件名或绝对路径 |
+| `AGYP_KEYCHAIN_SERVICE` | `gemini` | macOS Keychain 服务名 |
+| `AGYP_KEYCHAIN_ACCOUNT` | `antigravity` | macOS Keychain 账户名 |
 | `AGY_PLAN_MODEL` | *(空)* | `agyp plan` 默认附加的 `--model` 参数 |
 | `AGY_EXEC_MODEL` | *(空)* | `agyp exec` / `keepalive` 默认附加的 `--model` 参数 |
 | `AGYP_RESET_AFTER_SEC` | `1800` | 单账号稳定运行超过该秒数后重置连续切号计数 |
-| `AGYP_STARTUP_GRACE_SEC` | 常规 `3.0` / `-c` 会话 `8.0` | 启动后忽略限额正则匹配的静默保护窗（秒） |
-| `AGY_PROXY_URL` | *(自动探测)* | 显式指定自动注入的代理地址（如 `http://127.0.0.1:7890`） |
+| `AGYP_STARTUP_GRACE_SEC` | 常规 `3.0` / `-c` 会话 `8.0` | 启动后忽略 PTY 文本限额正则匹配的静默保护窗（秒） |
+| `AGYP_DISABLE_LOG_WATCH` | `0` | 设为 `1` 关闭独立 `--log-file` glog 限额监听，仅回退 PTY 扫描 |
+| `AGY_PROXY_URL` | *(自动探测)* | 显式指定注入的代理地址（优先于环境变量与自动探测，如 `http://127.0.0.1:7890`） |
 | `AGY_DISABLE_AUTO_PROXY` | `0` | 设为 `1` 关闭 `agyud` / `agyp` 的本地代理端口自动探测 |
 | `AGYUD_SKIP_PTY` | `0` | 设为 `1` 让 `agyud` 不经 `--pty-exec` 守护直接 `exec agy` |
 
@@ -178,6 +180,7 @@ agyp save exec1     # 执行号池 #1
 | `agyp exec1 [args...]` | 指定 `exec1` 启动，同样具备 ConPTY 限额自动切号接力能力 |
 | `agyp relay` | 手动切到下一个 `exec*` 账号，并立即注入计划文件断点续跑指令 |
 | `agyp keepalive` | 轮询唤醒并刷新号池内所有已保存 `.json` 快照的 OAuth 凭据，结束后自动切回原激活账号 |
+| `agyp usage [角色\|--json]` | 统计账号池下每个账号的 5h / Weekly 剩余配额与刷新时间并汇总均值（别名 `agyp quota`，跳过 `agyud` 补丁检查以加快查询，结束后自动切回原激活角色） |
 
 #### 3. Windows 常用环境变量
 | 环境变量 | 默认值 | 说明 |
@@ -187,33 +190,23 @@ agyp save exec1     # 执行号池 #1
 | `AGY_PLAN_MODEL` | *(空)* | `agyp plan` 默认附加的 `--model` 参数 |
 | `AGY_EXEC_MODEL` | *(空)* | `agyp exec` / `keepalive` 默认附加的 `--model` 参数 |
 | `AGYP_RESET_AFTER_SEC` | `1800` | 单账号稳定运行超过该秒数后重置连续切号计数 |
-| `AGYP_STARTUP_GRACE_SEC` | 常规 `3.0` / `-c` 会话 `8.0` | 启动后忽略限额正则匹配的静默保护窗（秒） |
-| `AGY_PROXY_URL` | *(自动探测)* | 显式指定自动注入的代理地址（如 `http://127.0.0.1:7890`） |
+| `AGYP_STARTUP_GRACE_SEC` | 常规 `3.0` / `-c` 会话 `8.0` | 启动后忽略 ConPTY 文本限额正则匹配的静默保护窗（秒） |
+| `AGYP_DISABLE_LOG_WATCH` | `0` | 设为 `1` 关闭独立 `--log-file` glog 限额监听，仅回退 ConPTY 扫描 |
+| `AGY_PROXY_URL` | *(自动探测)* | 显式指定注入的代理地址（优先于环境变量与自动探测，如 `http://127.0.0.1:7890`） |
 | `AGY_DISABLE_AUTO_PROXY` | `0` | 设为 `1` 关闭 `agyud` / `agyp` 的本地代理端口自动探测 |
-| `AGYUD_SKIP_PTY` | `0` | 设为 `1` 让 `agyud` 不经 `--pty-exec` 守护直接 `exec agy` |
 | `AGYP_PWSH` | 自动探测 `pwsh.exe` | 指定 PowerShell 可执行文件路径 |
 
 #### 4. 配置 Windows 定时保活（任务计划程序）
-`.\windows\install.ps1` 会在末尾自动注册名为 `agyp-keepalive` 的 Windows 计划任务（无需管理员权限）。如需手动注册或调整周期，可在 PowerShell 中执行：
-```powershell
-$ScriptPath = "$HOME\.local\bin\agyp.cmd"
-$Action     = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$ScriptPath`" keepalive >> `"$HOME\.gemini\agyp-keepalive.log`" 2>&1"
-$Trigger    = New-ScheduledTaskTrigger -Daily -DaysInterval 3 -At "10:00AM"
-$Settings   = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
-
-Register-ScheduledTask -TaskName "agyp-keepalive" -Action $Action -Trigger $Trigger -Settings $Settings -Force
-```
-
-常用运维命令（日常日志输出至 `%USERPROFILE%\.gemini\agyp-keepalive.log`）：
+`.\windows\install.ps1` 会自动注册名为 `AgypKeepalive` 的 Windows 计划任务（每日 10:00 执行 `agyp.ps1 keepalive`，无需管理员权限，兼容 PowerShell 5.1 与 7）。常用运维命令：
 ```powershell
 # 查看定时任务状态与下次运行时间
-Get-ScheduledTask -TaskName "agyp-keepalive" | Get-ScheduledTaskInfo
+Get-ScheduledTask -TaskName "AgypKeepalive" | Get-ScheduledTaskInfo
 
 # 立即手动触发一次保活测试
-Start-ScheduledTask -TaskName "agyp-keepalive"
+Start-ScheduledTask -TaskName "AgypKeepalive"
 
 # 卸载定时保活任务
-Unregister-ScheduledTask -TaskName "agyp-keepalive" -Confirm:$false
+Unregister-ScheduledTask -TaskName "AgypKeepalive" -Confirm:$false
 ```
 
 ---
@@ -227,11 +220,11 @@ Unregister-ScheduledTask -TaskName "agyp-keepalive" -Confirm:$false
 | **命令与角色** | `save` / `logout` / `status` / `plan` / `exec` / `relay` / `keepalive` / `usage` (`quota`)<br>`planner` + `exec*` 自然排序号池 | **完全一致** |
 | **凭据存储** | Keychain（`security`）<br>`profiles/*.b64`（`0600`），退出按活动角色守卫回写 | Credential Manager（`advapi32`）<br>**DPAPI** 加密 `profiles/*.json`，退出按活动角色守卫回写 |
 | **本地代理与热补丁** | 自动探测本机活跃代理端口并修正 `NO_PROXY`<br>进入 PTY 前预检并自动修补升级后的 `agy` | 自动探测本机活跃代理端口并修正 `NO_PROXY`<br>进入 ConPTY 前 `--patch-only` 预检并自动修补升级后的 `agy` |
-| **限额自动接力** | POSIX `pty` 实时监听 `429` / 配额耗尽<br>优雅退出、自动切号并注入续跑指令 | **ConPTY + Job Object** 实时监听<br>优雅退出、自动切号并注入续跑指令 |
-| **终端保护** | Kitty / Warp 原始字节透传<br>双击 `Ctrl+C` 兜底 + `TTY_RESET` | VT 模式透传 + UTF-8 代码页保护<br>双击 `Ctrl+C` 兜底 + `TTY_RESET` |
+| **限额自动接力** | POSIX `pty` + `--log-file` glog 监听<br>优雅退出、自动切号并注入 `-i` 续跑指令 | **ConPTY + Job Object** + `--log-file` glog 监听<br>优雅退出、自动切号并注入 `-i` 续跑指令 |
+| **终端保护** | Kitty / Warp 原始字节透传<br>双击 `Ctrl+C` 兜底 + `TTY_RESET` | VT 模式透传 + UTF-8 代码页保护<br>Win10 原始 `0x1B` / Win11+ `WIN32_ESC_PRESS` + 双击 `Ctrl+C` + `TTY_RESET` |
 | **并发锁** | `fcntl.flock` | `msvcrt.locking` |
-| **环境变量** | `AGY_BIN` / `AGY_PLAN_MODEL`<br>`AGY_EXEC_MODEL` / `AGYP_RESET_AFTER_SEC` | 同左 + `AGYP_CRED_TARGET` / `AGYP_PWSH` |
-| **定时保活** | `launchd`（`com.local.agyp-keepalive.plist`） | 任务计划程序（`agyp-keepalive`） |
+| **环境变量** | `AGY_BIN` / `AGY_PLAN_MODEL` / `AGY_EXEC_MODEL`<br>`AGYP_RESET_AFTER_SEC` / `AGYP_DISABLE_LOG_WATCH` | 同左 + `AGYP_CRED_TARGET` / `AGYP_PWSH` |
+| **定时保活** | `launchd`（`com.local.agyp-keepalive.plist`） | 任务计划程序（`AgypKeepalive`） |
 
 ---
 

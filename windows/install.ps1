@@ -91,7 +91,7 @@ $existing = if (Test-Path -LiteralPath $agentsFile) {
     ""
 }
 if ($existing -match "## 计划文件与接力规范") {
-    $updated = [regex]::Replace($existing, "(?s)## 计划文件与接力规范.*?(?=\r?\n## |\z)", $block)
+    $updated = [regex]::Replace($existing, "(?s)## 计划文件与接力规范.*?(?=\r?\n## |\z)", { param($m) $block })
 } else {
     $sep = if ($existing.Trim()) { "`r`n`r`n" } else { "" }
     $updated = $existing.TrimEnd() + $sep + $block

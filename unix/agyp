@@ -26,6 +26,8 @@ STATE_FILE = PROFILE_DIR / ".current_role"
 LOCK_FILE = PROFILE_DIR / ".agyp.lock"
 PLANS_DIR = REAL_HOME / "gemini" / "plans"
 AGY_LOG_DIR = REAL_HOME / ".gemini" / "antigravity-cli" / "log"
+KEYCHAIN_SERVICE = os.environ.get("AGYP_KEYCHAIN_SERVICE", "gemini")
+KEYCHAIN_ACCOUNT = os.environ.get("AGYP_KEYCHAIN_ACCOUNT", "antigravity")
 
 DEFAULT_RELAY_PROMPT = (
     f"检查 git status -s 并读取 {PLANS_DIR}/ 下最新的计划文件，"
@@ -33,28 +35,7 @@ DEFAULT_RELAY_PROMPT = (
 )
 
 # 严格匹配限额/HTTP 429 状态，避免代码行号或普通数字 429 误触
-QUOTA_PATTERN = re.compile(
-    r"(Individual quota reached|"
-    r"5-hour\s+(?:third-party\s+)?usage\s+limit\s+reached|"
-    r"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED|"
-    r"MODEL_QUOTA_EXHAUSTED|"
-    r"Resource has been exhausted|"
-    r"RESOURCE_EXHAUSTED|"
-    r"quota exceeded|"
-    r"exhausted your capacity|"
-    r"HTTP[/ ]+429\b|"
-    r"status(?:\s*code)?[:=\s]+429\b|"
-    r"error(?:\s*code)?[:=\s]+429\b|"
-    r"\b429\s+Too\s+Many\s+Requests\b)",
-    re.IGNORECASE,
-)
-
-# 仅匹配 agy 运行时实际错误日志（E/F 级 glog），彻底隔离 -c/恢复历史会话时的 TUI 重绘与工具文本
-GLOG_HEADER_RE = re.compile(
-    r"^([IWEF])\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+([^\s\]]+):\d+\]\s*(.*)$"
-)
-LOG_QUOTA_PATTERN = re.compile(
-    r"(transport error\s*\(\s*ResourceExhausted\b|"
+_QUOTA_CORE_PATTERN = (
     r"Individual quota reached|"
     r"5-hour\s+(?:third-party\s+)?usage\s+limit\s+reached|"
     r"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED|"
@@ -66,8 +47,17 @@ LOG_QUOTA_PATTERN = re.compile(
     r"HTTP[/ ]+429\b|"
     r"status(?:\s*code)?[:=\s]+429\b|"
     r"error(?:\s*code)?[:=\s]+429\b|"
-    r"\(code\s+429\)|"
-    r"\b429\s+Too\s+Many\s+Requests\b)",
+    r"\b429\s+Too\s+Many\s+Requests\b"
+)
+
+QUOTA_PATTERN = re.compile(rf"({_QUOTA_CORE_PATTERN})", re.IGNORECASE)
+
+# 仅匹配 agy 运行时实际错误日志（E/F 级 glog），彻底隔离 -c/恢复历史会话时的 TUI 重绘与工具文本
+GLOG_HEADER_RE = re.compile(
+    r"^([IWEF])\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+([^\s\]]+):\d+\]\s*(.*)$"
+)
+LOG_QUOTA_PATTERN = re.compile(
+    rf"(transport error\s*\(\s*ResourceExhausted\b|\(code\s+429\)|{_QUOTA_CORE_PATTERN})",
     re.IGNORECASE,
 )
 _LOG_FILE_SUPPORT_CACHE: dict[str, bool] = {}
@@ -400,21 +390,19 @@ def ensure_local_proxy_env() -> None:
     """Auto-detect local Clash/Sparkle/mihomo proxy if shell lacks proxy env vars."""
     if os.environ.get("AGY_DISABLE_AUTO_PROXY") == "1":
         return
+    explicit = os.environ.get("AGY_PROXY_URL", "").strip()
+    if explicit:
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+            os.environ[k] = explicit
+        os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
+        os.environ["NO_PROXY"] = "localhost,127.0.0.1,::1"
+        return
+
     if any(os.environ.get(k) for k in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")):
         no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
         if "socks" in no_proxy or "://" in no_proxy:
             os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
             os.environ["NO_PROXY"] = "localhost,127.0.0.1,::1"
-        return
-
-    explicit = os.environ.get("AGY_PROXY_URL", "").strip()
-    if explicit:
-        os.environ["http_proxy"] = explicit
-        os.environ["https_proxy"] = explicit
-        os.environ["HTTP_PROXY"] = explicit
-        os.environ["HTTPS_PROXY"] = explicit
-        os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
-        os.environ["NO_PROXY"] = "localhost,127.0.0.1,::1"
         return
 
     for port, scheme in ((7890, "http"), (7897, "http"), (6152, "http"), (7891, "socks5"), (1080, "socks5"), (10808, "socks5")):
@@ -490,7 +478,7 @@ def acquire_lock_with_warning():
 
 def keychain_read() -> str:
     res = subprocess.run(
-        ["security", "find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"],
+        ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"],
         capture_output=True,
         text=True,
     )
@@ -501,7 +489,7 @@ def keychain_read() -> str:
 
 def keychain_write(token: str) -> None:
     res = subprocess.run(
-        ["security", "add-generic-password", "-U", "-s", "gemini", "-a", "antigravity", "-w", token],
+        ["security", "add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w", token],
         capture_output=True,
         text=True,
     )
@@ -513,7 +501,7 @@ def keychain_write(token: str) -> None:
 
 def keychain_delete() -> bool:
     res = subprocess.run(
-        ["security", "delete-generic-password", "-s", "gemini", "-a", "antigravity"],
+        ["security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT],
         capture_output=True,
         text=True,
     )
@@ -530,7 +518,7 @@ def save_token(role: str) -> None:
     raw_token = keychain_read()
     if not raw_token:
         print(
-            "[agyp] 错误: 当前 Keychain 中未找到 gemini/antigravity 凭证，请先完成登录。",
+            f"[agyp] 错误: 当前 Keychain 中未找到 {KEYCHAIN_SERVICE}/{KEYCHAIN_ACCOUNT} 凭证，请先完成登录。",
             file=sys.stderr,
         )
         sys.exit(1)

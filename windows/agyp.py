@@ -36,27 +36,7 @@ DEFAULT_RELAY_PROMPT = (
     "跳过已标记 [x] 的步骤，从第一个未完成 [ ] 项继续执行。"
 )
 
-QUOTA_PATTERN = re.compile(
-    r"(Individual quota reached|"
-    r"5-hour\s+(?:third-party\s+)?usage\s+limit\s+reached|"
-    r"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED|"
-    r"MODEL_QUOTA_EXHAUSTED|"
-    r"Resource has been exhausted|"
-    r"RESOURCE_EXHAUSTED|"
-    r"quota exceeded|"
-    r"exhausted your capacity|"
-    r"HTTP[/ ]+429\b|"
-    r"status(?:\s*code)?[:=\s]+429\b|"
-    r"error(?:\s*code)?[:=\s]+429\b|"
-    r"\b429\s+Too\s+Many\s+Requests\b)",
-    re.IGNORECASE,
-)
-
-GLOG_HEADER_RE = re.compile(
-    r"^([IWEF])\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+([^\s\]]+):\d+\]\s*(.*)$"
-)
-LOG_QUOTA_PATTERN = re.compile(
-    r"(transport error\s*\(\s*ResourceExhausted\b|"
+_QUOTA_CORE_PATTERN = (
     r"Individual quota reached|"
     r"5-hour\s+(?:third-party\s+)?usage\s+limit\s+reached|"
     r"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED|"
@@ -68,8 +48,16 @@ LOG_QUOTA_PATTERN = re.compile(
     r"HTTP[/ ]+429\b|"
     r"status(?:\s*code)?[:=\s]+429\b|"
     r"error(?:\s*code)?[:=\s]+429\b|"
-    r"\(code\s+429\)|"
-    r"\b429\s+Too\s+Many\s+Requests\b)",
+    r"\b429\s+Too\s+Many\s+Requests\b"
+)
+
+QUOTA_PATTERN = re.compile(rf"({_QUOTA_CORE_PATTERN})", re.IGNORECASE)
+
+GLOG_HEADER_RE = re.compile(
+    r"^([IWEF])\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+([^\s\]]+):\d+\]\s*(.*)$"
+)
+LOG_QUOTA_PATTERN = re.compile(
+    rf"(transport error\s*\(\s*ResourceExhausted\b|\(code\s+429\)|{_QUOTA_CORE_PATTERN})",
     re.IGNORECASE,
 )
 _LOG_FILE_SUPPORT_CACHE: dict[str, bool] = {}
@@ -108,7 +96,6 @@ crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
 CRED_TYPE_GENERIC = 1
 CRED_PERSIST_LOCAL_MACHINE = 2
 ERROR_NOT_FOUND = 1168
-ERROR_OPERATION_ABORTED = 995
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
 
 STD_INPUT_HANDLE = -10
@@ -1340,9 +1327,6 @@ def _run_conpty_session_impl(
         while not stop_input.is_set():
             ok = kernel32.ReadFile(h_stdin, ibuf, 1024, ctypes.byref(n_read), None)
             if not ok:
-                err = ctypes.get_last_error()
-                if err == ERROR_OPERATION_ABORTED or stop_input.is_set():
-                    break
                 break
             if n_read.value == 0:
                 continue
