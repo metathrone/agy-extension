@@ -842,9 +842,9 @@ def run_pty_session(
                     exit_tail_buf.extend(data)
                     if len(exit_tail_buf) > 512:
                         del exit_tail_buf[:-512]
+                    # Do not match "\x1b[0 q" here: TUI modals (e.g. /quota + Esc) reset cursor/keyboard mode mid-session.
                     if b"\x1b[>4m\x1b[<1u" in exit_tail_buf and (
-                        b"\x1b[0 q" in exit_tail_buf
-                        or b"Resume with -c" in exit_tail_buf
+                        b"Resume with -c" in exit_tail_buf
                         or b"Caught panic:" in exit_tail_buf
                     ):
                         if tui_exit_deadline is None:
@@ -912,7 +912,7 @@ def run_pty_session(
                             if (now - last_ctrl_c) >= 0.15:
                                 user_abort = True
                                 break
-                        elif presses >= 2 or (now - last_ctrl_c) <= 3.0:
+                        elif presses >= 2 or (now - last_ctrl_c) <= 1.5:
                             # 给 agy 1.5 秒自行优雅退出；仅在卡死未退时由 agyp 兜底终止
                             abort_deadline = now + 1.5
                             last_ctrl_c = now

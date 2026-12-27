@@ -1055,6 +1055,10 @@ def map_ctrl_code(code: int) -> bytes | None:
 
 
 def map_alt_code(code: int, shift: bool = False) -> bytes | None:
+    if code == 13:
+        return b"\x1b\r"
+    if code in (8, 127):
+        return b"\x1b\x7f"
     if 32 <= code <= 126:
         ch = chr(code)
         if shift and "a" <= ch <= "z":
@@ -1143,7 +1147,11 @@ def normalize_vt_input(data: bytes) -> tuple[bytes, int]:
                 return unit * rc
         elif has_alt and not has_ctrl:
             alt_seq = map_alt_code(uc, shift=has_shift) if uc else None
-            if alt_seq is None and 65 <= vk <= 90:
+            if alt_seq is None and vk == 13:
+                alt_seq = b"\x1b\r"
+            elif alt_seq is None and vk == 8:
+                alt_seq = b"\x1b\x7f"
+            elif alt_seq is None and 65 <= vk <= 90:
                 alt_seq = map_alt_code(vk if has_shift else vk + 32)
             elif alt_seq is None and 48 <= vk <= 57 and not has_shift:
                 alt_seq = map_alt_code(vk)
@@ -1324,6 +1332,7 @@ def _run_conpty_session_impl(
     abort_deadline: float | None = None
     tui_exit_deadline: float | None = None
     tui_exited = False
+    exit_reason = "unknown"
 
     def flush_baseline_locked() -> None:
         if baseline_buf:
@@ -1351,9 +1360,9 @@ def _run_conpty_session_impl(
                         exit_tail_buf.extend(raw_chunk)
                         if len(exit_tail_buf) > 512:
                             del exit_tail_buf[:-512]
+                        # Do not match "\x1b[0 q" here: TUI modals (e.g. /quota + Esc) reset cursor/keyboard mode mid-session.
                         if b"\x1b[>4m\x1b[<1u" in exit_tail_buf and (
-                            b"\x1b[0 q" in exit_tail_buf
-                            or b"Resume with -c" in exit_tail_buf
+                            b"Resume with -c" in exit_tail_buf
                             or b"Caught panic:" in exit_tail_buf
                         ):
                             if tui_exit_deadline is None:
@@ -1434,7 +1443,7 @@ def _run_conpty_session_impl(
                     if abort_deadline is not None:
                         if (now - last_ctrl_c) >= 0.15:
                             force_now = True
-                    elif presses >= 2 or (now - last_ctrl_c) <= 3.0:
+                    elif presses >= 2 or (now - last_ctrl_c) <= 1.5:
                         abort_deadline = now + 1.5
                     last_ctrl_c = now
                 if force_now:
@@ -1460,8 +1469,10 @@ def _run_conpty_session_impl(
             wait_res = kernel32.WaitForSingleObject(pi.hProcess, 50)
             if wait_res == WAIT_OBJECT_0:
                 child_exited = True
+                exit_reason = "child_exited"
                 break
             if user_abort_event.is_set():
+                exit_reason = "user_abort_double_ctrl_c"
                 break
             now = time.monotonic()
             with state_lock:
@@ -1469,16 +1480,19 @@ def _run_conpty_session_impl(
                 cur_tui_dl = tui_exit_deadline
             if cur_abort_dl is not None and now >= cur_abort_dl:
                 user_abort_event.set()
+                exit_reason = "user_abort_deadline"
                 stop_output_display.set()
                 break
             if cur_tui_dl is not None and now >= cur_tui_dl:
                 tui_exited = True
+                exit_reason = "tui_exit_deadline"
                 stop_output_display.set()
                 break
             if enable_quota_watch and (now - last_quota_scan) >= 0.25:
                 last_quota_scan = now
                 if log_watcher is not None and log_watcher.poll():
                     quota_hit_event.set()
+                    exit_reason = "quota_hit_log"
                     stop_output_display.set()
                     break
                 if (now - start_time) >= startup_grace and not (
@@ -1501,6 +1515,7 @@ def _run_conpty_session_impl(
                         )
                         if matched:
                             quota_hit_event.set()
+                            exit_reason = "quota_hit_pty"
                             stop_output_display.set()
                             break
             cur_size = get_console_size(h_stdout)
@@ -1554,6 +1569,14 @@ def _run_conpty_session_impl(
             ):
                 if log_watcher.poll(flush_partial=True):
                     quota_hit_event.set()
+                    exit_reason = "quota_hit_log_final"
+
+        if debug_input:
+            try:
+                with open(debug_log, "a", encoding="utf-8") as df:
+                    df.write(f"{time.time():.3f} EXIT reason={exit_reason} elapsed={time.monotonic() - start_time:.2f}s tail={bytes(exit_tail_buf[-160:])!r}\n")
+            except OSError:
+                pass
 
     return quota_hit_event.is_set(), time.monotonic() - start_time
 
