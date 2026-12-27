@@ -1018,6 +1018,26 @@ def has_new_quota_match(text: str, baseline_windows: set[str]) -> bool:
     return False
 
 
+def split_incomplete_utf8(data: bytes) -> tuple[bytes, bytes]:
+    """Hold back 1..3 trailing bytes only when they form an incomplete UTF-8 sequence."""
+    if not data or data[-1] < 0x80:
+        return data, b""
+    n = len(data)
+    for back in range(1, min(4, n) + 1):
+        idx = n - back
+        b = data[idx]
+        if 0x80 <= b <= 0xBF:
+            continue
+        if 0xC2 <= b <= 0xDF:
+            return (data[:idx], data[idx:]) if back < 2 else (data, b"")
+        if 0xE0 <= b <= 0xEF:
+            return (data[:idx], data[idx:]) if back < 3 else (data, b"")
+        if 0xF0 <= b <= 0xF4:
+            return (data[:idx], data[idx:]) if back < 4 else (data, b"")
+        break
+    return data, b""
+
+
 def map_ctrl_code(code: int) -> bytes | None:
     if 97 <= code <= 122 or 65 <= code <= 90:
         return bytes([code & 0x1F])
@@ -1032,6 +1052,15 @@ def map_ctrl_code(code: int) -> bytes | None:
         45: b"\x1f",
         47: b"\x1f",
     }.get(code)
+
+
+def map_alt_code(code: int, shift: bool = False) -> bytes | None:
+    if 32 <= code <= 126:
+        ch = chr(code)
+        if shift and "a" <= ch <= "z":
+            ch = ch.upper()
+        return b"\x1b" + ch.encode("ascii")
+    return None
 
 
 def normalize_vt_input(data: bytes) -> tuple[bytes, int]:
@@ -1057,6 +1086,10 @@ def normalize_vt_input(data: bytes) -> tuple[bytes, int]:
                 if mask == 4 and ctrl_byte == b"\x03" and event_type == 1:
                     presses += 1
                 return (b"\x1b" + ctrl_byte) if mask == 6 else ctrl_byte
+        elif mask in (2, 3):
+            alt_seq = map_alt_code(codes[0], shift=(mask == 3))
+            if alt_seq is not None:
+                return alt_seq
         elif mask == 1 and codes[0] == 9:
             return b"\x1b[Z"
         elif mask == 0:
@@ -1079,6 +1112,10 @@ def normalize_vt_input(data: bytes) -> tuple[bytes, int]:
                 if mask == 4 and ctrl_byte == b"\x03":
                     presses += 1
                 return (b"\x1b" + ctrl_byte) if mask == 6 else ctrl_byte
+        elif mask in (2, 3):
+            alt_seq = map_alt_code(keycode, shift=(mask == 3))
+            if alt_seq is not None:
+                return alt_seq
         elif mask == 1 and keycode == 9:
             return b"\x1b[Z"
         elif mask == 0 and keycode == 27:
@@ -1104,6 +1141,14 @@ def normalize_vt_input(data: bytes) -> tuple[bytes, int]:
                     presses += rc
                 unit = (b"\x1b" + ctrl_byte) if has_alt else ctrl_byte
                 return unit * rc
+        elif has_alt and not has_ctrl:
+            alt_seq = map_alt_code(uc, shift=has_shift) if uc else None
+            if alt_seq is None and 65 <= vk <= 90:
+                alt_seq = map_alt_code(vk if has_shift else vk + 32)
+            elif alt_seq is None and 48 <= vk <= 57 and not has_shift:
+                alt_seq = map_alt_code(vk)
+            if alt_seq is not None:
+                return (alt_seq * rc) if kd != 0 else b""
         elif has_shift and not has_ctrl and not has_alt and vk == 9:
             return (b"\x1b[Z" * rc) if kd != 0 else b""
         elif not has_ctrl and not has_alt and not has_shift and vk == 27:
@@ -1166,6 +1211,15 @@ def _run_conpty_session_impl(
 
     orig_in_cp = kernel32.GetConsoleCP()
     orig_out_cp = kernel32.GetConsoleOutputCP()
+    # Set UTF-8 code pages before spawning ConPTY so host/child agree from initialization.
+    kernel32.SetConsoleCP(65001)
+    kernel32.SetConsoleOutputCP(65001)
+
+    def restore_console_cp() -> None:
+        if orig_in_cp:
+            kernel32.SetConsoleCP(orig_in_cp)
+        if orig_out_cp:
+            kernel32.SetConsoleOutputCP(orig_out_cp)
 
     pty_in_read = wintypes.HANDLE()
     pty_in_write = wintypes.HANDLE()
@@ -1179,10 +1233,12 @@ def _run_conpty_session_impl(
 
     sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), None, False)
     if not kernel32.CreatePipe(ctypes.byref(pty_in_read), ctypes.byref(pty_in_write), ctypes.byref(sa), 0):
+        restore_console_cp()
         raise OSError(f"CreatePipe(in) 失败: WinError {ctypes.get_last_error()}")
     if not kernel32.CreatePipe(ctypes.byref(pty_out_read), ctypes.byref(pty_out_write), ctypes.byref(sa), 0):
         safe_close_handle(pty_in_read)
         safe_close_handle(pty_in_write)
+        restore_console_cp()
         raise OSError(f"CreatePipe(out) 失败: WinError {ctypes.get_last_error()}")
 
     cols, rows = get_console_size(h_stdout)
@@ -1190,6 +1246,7 @@ def _run_conpty_session_impl(
     if hr != 0:
         for h in (pty_in_read, pty_in_write, pty_out_read, pty_out_write):
             safe_close_handle(h)
+        restore_console_cp()
         raise OSError(f"CreatePseudoConsole 失败: HRESULT 0x{hr & 0xFFFFFFFF:08X}")
 
     try:
@@ -1226,6 +1283,7 @@ def _run_conpty_session_impl(
         kernel32.ClosePseudoConsole(h_pc)
         for h in (pty_in_read, pty_in_write, pty_out_read, pty_out_write, h_job):
             safe_close_handle(h)
+        restore_console_cp()
         raise
 
     if attr_initialized and attr_buf is not None:
@@ -1234,8 +1292,6 @@ def _run_conpty_session_impl(
     safe_close_handle(pty_in_read)
     safe_close_handle(pty_out_write)
 
-    kernel32.SetConsoleCP(65001)
-    kernel32.SetConsoleOutputCP(65001)
     new_in_mode = (orig_in_mode.value & ~(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | 0x0010 | 0x0008)) | ENABLE_VIRTUAL_TERMINAL_INPUT
     kernel32.SetConsoleMode(h_stdin, new_in_mode)
 
@@ -1278,17 +1334,21 @@ def _run_conpty_session_impl(
         nonlocal tail_dirty, tui_exit_deadline
         buf = (ctypes.c_char * 16384)()
         n_read = wintypes.DWORD(0)
+        utf8_tail = b""
         while True:
             ok = kernel32.ReadFile(pty_out_read, buf, 16384, ctypes.byref(n_read), None)
             if not ok or n_read.value == 0:
                 break
-            chunk = bytes(buf[: n_read.value])
+            raw_chunk = bytes(buf[: n_read.value])
             if not stop_output_display.is_set():
-                write_handle_all(h_stdout, chunk)
+                # Avoid splitting multi-byte UTF-8 glyphs across WriteFile calls (prevents mojibake & cursor drift).
+                chunk, utf8_tail = split_incomplete_utf8(utf8_tail + raw_chunk)
+                if chunk:
+                    write_handle_all(h_stdout, chunk)
                 now_out = time.monotonic()
                 with state_lock:
                     if (now_out - start_time) >= 0.5:
-                        exit_tail_buf.extend(chunk)
+                        exit_tail_buf.extend(raw_chunk)
                         if len(exit_tail_buf) > 512:
                             del exit_tail_buf[:-512]
                         if b"\x1b[>4m\x1b[<1u" in exit_tail_buf and (
@@ -1304,19 +1364,21 @@ def _run_conpty_session_impl(
                     if use_pty_fallback:
                         if not quota_armed or (now_out - start_time) < startup_grace:
                             if is_resume_session:
-                                baseline_buf.extend(chunk)
+                                baseline_buf.extend(raw_chunk)
                                 if len(baseline_buf) > 16384:
                                     record_quota_windows(clean_ansi(bytes(baseline_buf)), baseline_windows)
                                     del baseline_buf[:-2048]
                         else:
                             flush_baseline_locked()
-                            tail_buf.extend(chunk)
+                            tail_buf.extend(raw_chunk)
                             if len(tail_buf) > 8192:
                                 del tail_buf[:-8192]
                             tail_dirty = True
                     elif log_watcher is not None and log_watcher.seen_output and tail_buf:
                         tail_buf.clear()
                         tail_dirty = False
+        if utf8_tail and not stop_output_display.is_set():
+            write_handle_all(h_stdout, utf8_tail)
 
     def input_pump() -> None:
         nonlocal abort_deadline, quota_armed, tail_dirty
@@ -1324,13 +1386,16 @@ def _run_conpty_session_impl(
         n_read = wintypes.DWORD(0)
         last_ctrl_c = 0.0
         esc_buf = b""
+        utf8_in_tail = b""
         while not stop_input.is_set():
             ok = kernel32.ReadFile(h_stdin, ibuf, 1024, ctypes.byref(n_read), None)
             if not ok:
                 break
             if n_read.value == 0:
                 continue
-            raw = bytes(ibuf[: n_read.value])
+            raw, utf8_in_tail = split_incomplete_utf8(utf8_in_tail + bytes(ibuf[: n_read.value]))
+            if not raw:
+                continue
             if not esc_buf and b"\x03" not in raw and b"\x1b" not in raw:
                 forward_chunk = raw
                 presses = 0
@@ -1478,10 +1543,7 @@ def _run_conpty_session_impl(
 
         kernel32.SetConsoleMode(h_stdin, orig_in_mode.value)
         kernel32.SetConsoleMode(h_stdout, orig_out_mode.value)
-        if orig_in_cp:
-            kernel32.SetConsoleCP(orig_in_cp)
-        if orig_out_cp:
-            kernel32.SetConsoleOutputCP(orig_out_cp)
+        restore_console_cp()
 
         if log_watcher is not None:
             if (
