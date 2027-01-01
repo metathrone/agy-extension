@@ -27,7 +27,9 @@ LOCK_FILE = PROFILE_DIR / ".agyp.lock"
 PLANS_DIR = REAL_HOME / "gemini" / "plans"
 AGY_LOG_DIR = REAL_HOME / ".gemini" / "antigravity-cli" / "log"
 KEYCHAIN_SERVICE = os.environ.get("AGYP_KEYCHAIN_SERVICE", "gemini")
-KEYCHAIN_ACCOUNT = os.environ.get("AGYP_KEYCHAIN_ACCOUNT", "antigravity")
+KEYCHAIN_ACCOUNT_LEGACY = os.environ.get("AGYP_KEYCHAIN_ACCOUNT", "antigravity")
+KEYCHAIN_ACCOUNT_UNIFIED = os.environ.get("AGYP_KEYCHAIN_ACCOUNT_UNIFIED", "antigravity-unified")
+KEYCHAIN_VALUE_PREFIX = "go-keyring-base64:"
 
 DEFAULT_RELAY_PROMPT = (
     f"检查 git status -s 并读取 {PLANS_DIR}/ 下最新的计划文件，"
@@ -476,9 +478,53 @@ def acquire_lock_with_warning():
     return fd
 
 
-def keychain_read() -> str:
+def _decode_keychain_token(raw_token: str) -> dict:
+    """Decode a macOS Keychain / snapshot credential value into its JSON payload.
+
+    Antigravity stores values as `go-keyring-base64:<base64(JSON)>`; older releases
+    wrote the same wrapper to account `antigravity`, while 1.6.3+ writes account
+    `antigravity-unified` with an extra `"unified": true` marker.
+    """
+    raw = str(raw_token or "").strip()
+    if not raw:
+        raise ValueError("empty credential payload")
+    payload = raw[len(KEYCHAIN_VALUE_PREFIX):] if raw.startswith(KEYCHAIN_VALUE_PREFIX) else raw
+    if payload.lstrip().startswith("{"):
+        obj = json.loads(payload)
+    else:
+        obj = json.loads(base64.b64decode(payload).decode("utf-8"))
+    if not isinstance(obj, dict) or not isinstance(obj.get("token"), dict):
+        raise ValueError("credential payload is not a valid token object")
+    return obj
+
+
+def _encode_keychain_token(obj: dict) -> str:
+    compact = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    return KEYCHAIN_VALUE_PREFIX + base64.b64encode(compact.encode("utf-8")).decode("ascii")
+
+
+def _normalize_keychain_token(raw_or_obj, *, unified: bool) -> str:
+    obj = raw_or_obj if isinstance(raw_or_obj, dict) else _decode_keychain_token(raw_or_obj)
+    obj = json.loads(json.dumps(obj))
+    if unified:
+        obj["unified"] = True
+    else:
+        obj.pop("unified", None)
+    return _encode_keychain_token(obj)
+
+
+def _token_account_email(raw_token: str) -> str:
+    try:
+        obj = _decode_keychain_token(raw_token)
+    except Exception:
+        return ""
+    val = obj.get("id_token_email")
+    return val.strip().lower() if isinstance(val, str) else ""
+
+
+def _security_find_generic(account: str) -> str:
     res = subprocess.run(
-        ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"],
+        ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"],
         capture_output=True,
         text=True,
     )
@@ -487,21 +533,21 @@ def keychain_read() -> str:
     return res.stdout.rstrip("\r\n")
 
 
-def keychain_write(token: str) -> None:
+def _security_add_generic(account: str, token: str) -> None:
     res = subprocess.run(
-        ["security", "add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w", token],
+        ["security", "add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", account, "-w", token],
         capture_output=True,
         text=True,
     )
     if res.returncode != 0:
         err = res.stderr.strip() or f"exit {res.returncode}"
-        print(f"[agyp] 错误: 写入 Keychain 失败: {err}", file=sys.stderr)
+        print(f"[agyp] 错误: 写入 Keychain ({account}) 失败: {err}", file=sys.stderr)
         sys.exit(1)
 
 
-def keychain_delete() -> bool:
+def _security_delete_generic(account: str) -> bool:
     res = subprocess.run(
-        ["security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT],
+        ["security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account],
         capture_output=True,
         text=True,
     )
@@ -513,20 +559,68 @@ def keychain_delete() -> bool:
     raise OSError(err.strip() or f"security delete-generic-password exit {res.returncode}")
 
 
+def keychain_read() -> str:
+    """Read the active Antigravity credential.
+
+    New agy (1.6.3+) is authoritative through `gemini/antigravity-unified`; fall
+    back to the legacy `gemini/antigravity` item for older agy versions.
+    """
+    unified = _security_find_generic(KEYCHAIN_ACCOUNT_UNIFIED)
+    if unified:
+        return unified
+    return _security_find_generic(KEYCHAIN_ACCOUNT_LEGACY)
+
+
+def keychain_write(token: str) -> None:
+    """Write the credential to both unified and legacy Keychain items.
+
+    Writing both keeps 1.6.3+ (`antigravity-unified`) and older agy releases
+    (`antigravity`) in sync so switching roles never leaves a stale active account.
+    """
+    try:
+        unified_token = _normalize_keychain_token(token, unified=True)
+        legacy_token = _normalize_keychain_token(token, unified=False)
+    except Exception as exc:
+        print(f"[agyp] 错误: 凭证格式无法解析: {exc}", file=sys.stderr)
+        sys.exit(1)
+    _security_add_generic(KEYCHAIN_ACCOUNT_UNIFIED, unified_token)
+    _security_add_generic(KEYCHAIN_ACCOUNT_LEGACY, legacy_token)
+
+
+def keychain_delete() -> bool:
+    deleted = False
+    for account in (KEYCHAIN_ACCOUNT_UNIFIED, KEYCHAIN_ACCOUNT_LEGACY):
+        if _security_delete_generic(account):
+            deleted = True
+    return deleted
+
+
 def save_token(role: str) -> None:
     ensure_profile_dir()
     raw_token = keychain_read()
     if not raw_token:
         print(
-            f"[agyp] 错误: 当前 Keychain 中未找到 {KEYCHAIN_SERVICE}/{KEYCHAIN_ACCOUNT} 凭证，请先完成登录。",
+            "[agyp] 错误: 当前 Keychain 中未找到 Antigravity 凭证，请先完成登录。",
             file=sys.stderr,
         )
         sys.exit(1)
+    try:
+        unified_token = _normalize_keychain_token(raw_token, unified=True)
+        legacy_token = _normalize_keychain_token(raw_token, unified=False)
+    except Exception as exc:
+        print(f"[agyp] 错误: 当前 Keychain 凭证格式无法解析: {exc}", file=sys.stderr)
+        sys.exit(1)
     token_file = PROFILE_DIR / f"{role}.b64"
-    encoded = base64.b64encode(raw_token.encode("utf-8")).decode("ascii") + "\n"
+    # Keep snapshots in the unified-compatible format (still base64-encoded raw keychain value).
+    encoded = base64.b64encode(unified_token.encode("utf-8")).decode("ascii") + "\n"
     write_secret_file(token_file, encoded)
+    # Sync both Keychain items to the freshly saved account as well.
+    _security_add_generic(KEYCHAIN_ACCOUNT_UNIFIED, unified_token)
+    _security_add_generic(KEYCHAIN_ACCOUNT_LEGACY, legacy_token)
     write_state(role)
-    print(f"[agyp] 已无损保存快照: {role} ({token_file})")
+    email = _token_account_email(unified_token)
+    suffix = f" [{email}]" if email else ""
+    print(f"[agyp] 已无损保存快照: {role} ({token_file}){suffix}")
 
 
 def apply_token(role: str) -> None:
@@ -563,10 +657,36 @@ def sync_back_token(role: str) -> None:
     if read_state() != role:
         return
     latest = keychain_read()
-    if latest:
-        token_file = PROFILE_DIR / f"{role}.b64"
-        encoded = base64.b64encode(latest.encode("utf-8")).decode("ascii") + "\n"
-        write_secret_file(token_file, encoded)
+    if not latest:
+        return
+    token_file = PROFILE_DIR / f"{role}.b64"
+    try:
+        saved_email = ""
+        if token_file.is_file():
+            saved_raw = base64.b64decode(token_file.read_text(encoding="utf-8").strip()).decode("utf-8")
+            saved_email = _token_account_email(saved_raw)
+        latest_email = _token_account_email(latest)
+        # Never overwrite an existing role snapshot with a different account
+        # (e.g. user signed into a new account inside an old agyp/agy session).
+        if saved_email and latest_email and saved_email != latest_email:
+            print(
+                f"[agyp] 警告: 当前 Keychain 账号 ({latest_email}) 与快照 {role} ({saved_email}) 不一致，"
+                f"已保留原 {role}.b64；如需保存新账号请执行 agyp save <新角色名>。",
+                file=sys.stderr,
+            )
+            return
+        normalized = _normalize_keychain_token(latest, unified=True)
+        legacy_token = _normalize_keychain_token(latest, unified=False)
+    except Exception as exc:
+        print(f"[agyp] 警告: 回写快照 {role} 失败，已保留原文件: {exc}", file=sys.stderr)
+        return
+    encoded = base64.b64encode(normalized.encode("utf-8")).decode("ascii") + "\n"
+    write_secret_file(token_file, encoded)
+    # Keep the legacy item in sync too when agy refreshed only the unified item.
+    try:
+        _security_add_generic(KEYCHAIN_ACCOUNT_LEGACY, legacy_token)
+    except SystemExit:
+        pass
 
 
 def next_executor_after(base_role: str) -> str:
